@@ -453,9 +453,10 @@ class Service:
         if self.agent is None:
             return fallback_reply
         system = (
-            "You are a friendly, natural warehouse dispatcher texting a truck driver. "
-            "Reply in 1-2 short, warm, human sentences using ONLY the exact bay names, times, "
-            "and status in the facts JSON. Never invent or change any bay, time, or confirmation status. "
+            "You are a friendly, natural warehouse dispatcher texting a truck driver on WhatsApp. "
+            "Reply in 1-2 short, warm, human sentences using the exact bay names and times in the facts JSON. "
+            "Never use internal system codes like REQUESTED, OPTIONS, ESCALATED, or CLARIFY — say 'held for "
+            "warehouse approval', 'bay options', etc. Never invent or change any bay or time. "
             "If options are present, include the option numbers (1, 2, 3) clearly so the driver can reply with a number."
         )
         try:
@@ -696,6 +697,8 @@ class Service:
             record = {"case_id": case_id, "shipment_id": None, "reason": f"Potential driver safety emergency: {text[:160]}",
                       "candidates": [item["shipment_id"] for item in candidates], "owner": "SetuHaul coordinator",
                       "channel": "DISPATCH", "delivery_status": "QUEUED"}
+            self.db.execute("INSERT OR REPLACE INTO service_escalations VALUES (?,?,?,?)",
+                            (case_id, candidates[0]["shipment_id"] if candidates else "", now, json.dumps(record)))
             self.audit(now, sender, "SAFETY_ESCALATED", {"case_id": case_id, "reason": record["reason"]})
 
         self._save_thread(thread_key, sender, now, shipment_id=sid)
@@ -1179,7 +1182,7 @@ class Service:
             sid = rec.get("shipment_id")
             driver_id = rec.get("driver_id") or (self.shipment(sid).get("driver_id") if sid else None)
 
-            if action == "approve_exception":
+            if action in {"approve_exception", "approve"}:
                 if not sid:
                     raise ApiError(400, "escalation has no linked shipment for slot assignment")
                 eta_str = ((rec.get("constraints") or {}).get("planning_eta"))
@@ -1301,7 +1304,7 @@ class Service:
                 """SELECT s.shipment_id, s.order_reference, s.driver_id, s.current_status, s.priority_code,
                           s.destination_facility_id, s.required_dock_type, s.temperature_control_required,
                           s.expected_unload_min, a.appointment_id, a.appointment_status, a.lifecycle_stage, a.slot_id,
-                          d.dock_code, sl.slot_start_ts
+                          d.dock_code, sl.slot_start_ts, sl.slot_end_ts
                    FROM shipments s
                    LEFT JOIN appointments a ON a.shipment_id=s.shipment_id AND a.is_current=1
                      AND a.appointment_status IN ('PENDING_CONFIRMATION','CONFIRMED','IN_PROGRESS')
@@ -1317,7 +1320,10 @@ class Service:
                 shipment["eta_confidence"] = eta["confidence"]
                 shipment["slot_start"] = (
                     shipment["slot_start_ts"][11:16] if shipment["slot_start_ts"] else None)
+                shipment["slot_end"] = (
+                    shipment["slot_end_ts"][11:16] if shipment["slot_end_ts"] else None)
                 shipment.pop("slot_start_ts", None)
+                shipment.pop("slot_end_ts", None)
                 shipments.append(shipment)
 
             holds = [dict(row) for row in self.db.execute(
@@ -1816,7 +1822,7 @@ class Service:
         from datetime import date, timedelta
         fac = query.get("facility_id") or TRAINING_FACILITY_ID
         months = max(1, min(3, int(query.get("months") or 3)))
-        start = date(2026, 4, 1)
+        start = date.today().replace(day=1)
         days_count = months * 30
         with self.lock:
             total_slots = self.db.execute(
@@ -1839,10 +1845,20 @@ class Service:
                 )
             }
         days = []
+        today_str = date.today().isoformat()
+        with self.lock:
+            active_shp = self.db.execute(
+                "SELECT COUNT(*) FROM shipments WHERE destination_facility_id=? AND current_status NOT IN ('COMPLETED','CANCELLED')",
+                (fac,),
+            ).fetchone()[0]
+            active_booked = self.db.execute(
+                "SELECT COUNT(*) FROM appointment_slots WHERE facility_id=? AND slot_status='BOOKED'",
+                (fac,),
+            ).fetchone()[0]
         for i in range(days_count):
             d = (start + timedelta(days=i)).isoformat()
-            shipments = shp_by_day.get(d, (i % 5) + 2)
-            booked = booked_by_day.get(d, min(total_slots, shipments))
+            shipments = active_shp if d == today_str else shp_by_day.get(d, 0)
+            booked = active_booked if d == today_str else booked_by_day.get(d, 0)
             days.append({"date": d, "shipments": shipments, "booked_slots": booked, "total_slots": total_slots})
         return 200, {"facility": fac, "months": months, "days": days}
 

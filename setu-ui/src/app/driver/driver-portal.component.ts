@@ -126,12 +126,16 @@ export class DriverPortalComponent implements OnInit {
     });
   }
 
+  private liveNow(): string {
+    return new Date().toTimeString().slice(0, 5);
+  }
+
   checkIn(): void {
-    this.api.checkin(this.me.active_trip.appointment_id, this.pinInput, '10:35').subscribe(() => this.loadMe());
+    this.api.checkin(this.me.active_trip.appointment_id, this.pinInput, this.liveNow()).subscribe(() => this.loadMe());
   }
 
   checkOut(): void {
-    this.api.checkout(this.me.active_trip.appointment_id, false, '11:30').subscribe(() => this.loadMe());
+    this.api.checkout(this.me.active_trip.appointment_id, false, this.liveNow()).subscribe(() => this.loadMe());
   }
 
   sendChat(): void {
@@ -140,7 +144,7 @@ export class DriverPortalComponent implements OnInit {
       external_id: `drv-${Date.now()}`,
       sender: this.me.driver_id,
       thread_id: `DIRECT-${this.me.driver_id}`,
-      now: '10:30',
+      now: this.liveNow(),
       text: this.chatInput,
       auto_confirm: true,
     }).subscribe(() => {

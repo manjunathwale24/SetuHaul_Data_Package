@@ -71,7 +71,7 @@ import { ApiService } from '../api.service';
       <section class="card">
         <div class="sec-head">
           <h3>Dock Bays ({{ data.facility }})</h3>
-          <span class="muted">Sim Time: {{ data.now }}</span>
+          <span class="badge badge-green">LIVE · {{ todayDate }} {{ liveClock }}</span>
         </div>
         <div class="bay-grid">
           <div class="bay-card" *ngFor="let dock of (data.docks || [])">
@@ -79,7 +79,7 @@ import { ApiService } from '../api.service';
               <strong>{{ dock.dock }}</strong>
               <span class="badge badge-blue">{{ dock.type }}</span>
             </div>
-            <div class="slot-row" *ngFor="let s of dock.slots.slice(0, 6)">
+            <div class="slot-row" *ngFor="let s of dock.slots">
               <span class="slot-time">{{ fmtMin(s.start) }}</span>
               <span class="badge" [ngClass]="stateBadge(s.state)">{{ s.state }}</span>
               <span class="muted" *ngIf="s.shipment_id">{{ s.shipment_id }}</span>
@@ -103,8 +103,11 @@ import { ApiService } from '../api.service';
             <tr *ngFor="let sh of data.shipments">
               <td><strong>{{ sh.shipment_id }}</strong></td>
               <td>{{ sh.driver_id }}</td>
-              <td>{{ sh.dock_code || '—' }} {{ sh.slot_start || '' }}</td>
-              <td><span class="badge badge-blue">{{ sh.lifecycle_stage || sh.current_status }}</span></td>
+              <td>{{ sh.dock_code || '—' }} {{ sh.slot_start || '' }}<span *ngIf="sh.slot_end">–{{ sh.slot_end }}</span></td>
+              <td>
+                <span class="badge badge-blue">{{ sh.lifecycle_stage || sh.current_status }}</span>
+                <span class="badge badge-red" *ngIf="isDelayed(sh)" style="margin-left:6px">DELAYED</span>
+              </td>
               <td class="act-cell">
                 <button class="btn btn-primary btn-xs" *ngIf="sh.appointment_id && sh.lifecycle_stage==='CHECKED_IN'"
                         (click)="startLoading(sh.appointment_id)">Start Filling</button>
@@ -124,7 +127,7 @@ import { ApiService } from '../api.service';
         <div class="sec-head">
           <h3>Shipment &amp; Dock Calendar — {{ monthLabel() }}</h3>
           <div class="tab-pills">
-            <input type="date" [value]="selectedDay?.date || todayDate" min="2026-04-01" max="2026-06-29"
+            <input type="date" [value]="selectedDay?.date || todayDate" [min]="calDays[0]?.date" [max]="calDays[calDays.length-1]?.date"
                    (change)="pickDate($any($event.target).value)" />
             <button class="pill" [disabled]="calMonthIdx === 0" (click)="calMonthIdx = calMonthIdx - 1">Prev</button>
             <button class="pill" [disabled]="calMonthIdx >= 2" (click)="calMonthIdx = calMonthIdx + 1">Next</button>
@@ -140,7 +143,7 @@ import { ApiService } from '../api.service';
                   [class.active]="selectedDay?.date === d.date">
             <span class="cal-dt">{{ d.date.slice(8) }}</span>
             <span class="cal-cnt">{{ d.shipments }} shipments</span>
-            <span class="cal-cnt">{{ d.booked_slots }}/{{ d.total_slots }} bays</span>
+            <span class="cal-cnt">{{ d.booked_slots }}/{{ d.total_slots }} slots</span>
           </button>
         </div>
       </section>
@@ -193,21 +196,36 @@ export class OperationsComponent implements OnInit, OnDestroy {
   data: any = null;
   calDays: any[] = [];
   calMonthIdx = 0;
-  todayDate = '2026-04-01';
+  todayDate = new Date().toISOString().slice(0, 10);
+  liveClock = new Date().toTimeString().slice(0, 8);
   selectedDay: any = null;
   threadFilter: 'active' | 'closed' = 'active';
   private timer: any;
+  private clockTimer: any;
 
   constructor(private api: ApiService) {}
 
   ngOnInit(): void {
     this.ensureManagerSession();
     this.refresh();
-    this.timer = setInterval(() => this.refresh(), 5000);
+    this.timer = setInterval(() => this.refresh(), 2000);
+    this.clockTimer = setInterval(() => (this.liveClock = new Date().toTimeString().slice(0, 8)), 1000);
   }
 
   ngOnDestroy(): void {
     if (this.timer) clearInterval(this.timer);
+    if (this.clockTimer) clearInterval(this.clockTimer);
+  }
+
+  liveNow(): string {
+    return new Date().toTimeString().slice(0, 5);
+  }
+
+  isDelayed(sh: any): boolean {
+    if (!sh?.appointment_id) return false;
+    const now = this.liveNow();
+    if (sh.slot_end && now > sh.slot_end && ['ASSIGNED', 'CHECKED_IN', 'LOADING', 'READY_CHECKOUT'].includes(sh.lifecycle_stage)) return true;
+    return sh.lifecycle_stage === 'ASSIGNED' && !!sh.slot_start && now > sh.slot_start;
   }
 
   private ensureManagerSession(): void {
@@ -217,10 +235,10 @@ export class OperationsComponent implements OnInit, OnDestroy {
   }
 
   refresh(): void {
-    this.api.activity('10:30', this.api.facilityId).subscribe((res) => (this.data = res));
+    this.api.activity(this.liveNow(), this.api.facilityId).subscribe((res) => (this.data = res));
     this.api.calendar(3, this.api.facilityId).subscribe((res) => {
       this.calDays = res.days || [];
-      if (!this.selectedDay && this.calDays.length) this.selectedDay = this.calDays[0];
+      if (!this.selectedDay && this.calDays.length) this.selectedDay = this.calDays.find((d: any) => d.date === this.todayDate) || this.calDays[0];
     });
   }
 
@@ -277,13 +295,20 @@ export class OperationsComponent implements OnInit, OnDestroy {
     this.api.closeThread(key, '10:30').subscribe(() => this.refresh());
   }
 
+  private monthPrefixes(): string[] {
+    return Array.from(new Set(this.calDays.map((d) => d.date.slice(0, 7))));
+  }
+
   monthLabel(): string {
-    return ['April 2026', 'May 2026', 'June 2026'][this.calMonthIdx] || '';
+    const p = this.monthPrefixes()[this.calMonthIdx];
+    if (!p) return '';
+    const dt = new Date(p + '-01T00:00:00');
+    return dt.toLocaleString('en-US', { month: 'long', year: 'numeric' });
   }
 
   monthDays(): any[] {
-    const prefix = ['2026-04', '2026-05', '2026-06'][this.calMonthIdx];
-    return this.calDays.filter((d) => d.date.startsWith(prefix));
+    const prefix = this.monthPrefixes()[this.calMonthIdx];
+    return prefix ? this.calDays.filter((d) => d.date.startsWith(prefix)) : [];
   }
 
   monthPads(): number[] {
@@ -294,7 +319,7 @@ export class OperationsComponent implements OnInit, OnDestroy {
   }
 
   pickDate(val: string): void {
-    const idx = ['2026-04', '2026-05', '2026-06'].indexOf(val.slice(0, 7));
+    const idx = this.monthPrefixes().indexOf(val.slice(0, 7));
     if (idx >= 0) this.calMonthIdx = idx;
     const found = this.calDays.find((d) => d.date === val);
     if (found) this.selectedDay = found;

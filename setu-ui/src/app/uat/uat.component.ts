@@ -37,6 +37,16 @@ import { ApiService } from '../api.service';
             <span class="badge badge-blue">{{ result.status }}</span>
             <p class="muted">{{ result.reply || result.question }}</p>
           </div>
+          <div class="triage-box" *ngIf="activeDriverShipment() as sh">
+            <strong>Bay Status ({{ sh.shipment_id }} · {{ sh.dock_code || 'Unassigned' }}):</strong>
+            <span class="badge badge-blue">{{ sh.lifecycle_stage || sh.current_status }}</span>
+            <div class="form-row" *ngIf="sh.appointment_id" style="margin-top:6px">
+              <button class="btn btn-primary btn-xs" *ngIf="sh.lifecycle_stage==='CHECKED_IN'" (click)="startLoading(sh.appointment_id)">Start Filling</button>
+              <button class="btn btn-success btn-xs" *ngIf="sh.lifecycle_stage==='LOADING'" (click)="releaseBay(sh.appointment_id)">Finish &amp; Release</button>
+              <button class="btn btn-warning btn-xs" *ngIf="sh.lifecycle_stage==='READY_CHECKOUT'" (click)="checkout(sh.appointment_id)">Checkout</button>
+              <button class="btn btn-danger btn-xs" *ngIf="sh.lifecycle_stage==='ASSIGNED'" (click)="noShow(sh.appointment_id)">No-Show</button>
+            </div>
+          </div>
         </section>
 
         <!-- Manager Escalations & Main UI Bay Reflection -->
@@ -91,8 +101,16 @@ export class UatComponent implements OnInit {
 
   ngOnInit(): void { this.refresh(); }
 
+  private liveNow(): string {
+    return new Date().toTimeString().slice(0, 5);
+  }
+
   refresh(): void {
-    this.api.activity('10:30', this.api.facilityId).subscribe((res) => (this.activity = res));
+    this.api.activity(this.liveNow(), this.api.facilityId).subscribe((res) => (this.activity = res));
+  }
+
+  activeDriverShipment(): any {
+    return (this.activity?.shipments || []).find((s: any) => s.driver_id === this.driverId);
   }
 
   fmtMin(m: number): string {
@@ -103,19 +121,35 @@ export class UatComponent implements OnInit {
     if (!this.text.trim()) return;
     this.api.postMessage({
       external_id: `uat-${Date.now()}`, sender: this.driverId,
-      thread_id: `${this.driverId}-uat`, now: '10:30', text: this.text,
+      thread_id: `${this.driverId}-uat`, now: this.liveNow(), text: this.text,
     }).subscribe((res) => { this.result = res; this.text = ''; this.refresh(); });
   }
 
+  startLoading(aptId: string): void {
+    this.api.startLoading(aptId, this.liveNow()).subscribe(() => this.refresh());
+  }
+
+  releaseBay(aptId: string): void {
+    this.api.releaseBay(aptId, this.liveNow()).subscribe(() => this.refresh());
+  }
+
+  checkout(aptId: string): void {
+    this.api.checkout(aptId, true, this.liveNow()).subscribe(() => this.refresh());
+  }
+
+  noShow(aptId: string): void {
+    this.api.noShow(aptId, this.liveNow()).subscribe(() => this.refresh());
+  }
+
   resolveEsc(caseId: string, slotId: string): void {
-    this.api.resolveEscalation(caseId, { action: 'APPROVE', slot_id: slotId, now: '10:30' }).subscribe(() => this.refresh());
+    this.api.resolveEscalation(caseId, { action: 'APPROVE', slot_id: slotId, now: this.liveNow() }).subscribe(() => this.refresh());
   }
 
   rejectEsc(caseId: string): void {
-    this.api.resolveEscalation(caseId, { action: 'REJECT', now: '10:30' }).subscribe(() => this.refresh());
+    this.api.resolveEscalation(caseId, { action: 'REJECT', now: this.liveNow() }).subscribe(() => this.refresh());
   }
 
   wipe(): void {
-    this.api.wipeUat('12:00').subscribe(() => { this.result = null; this.refresh(); });
+    this.api.wipeUat(this.liveNow()).subscribe(() => { this.result = null; this.refresh(); });
   }
 }
