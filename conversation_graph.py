@@ -9,8 +9,10 @@ from langgraph.graph import END, START, StateGraph
 
 
 _SAFETY_EMERGENCY = re.compile(
-    r"\b(?:emergency|accident|fire|injur(?:y|ed)|medical|brakes?\s+(?:failed|failure|not working)|"
-    r"failed brakes|steering\s+(?:failed|failure|not working)|tyre burst|tire burst|fuel leak)\b",
+    r"\b(?:emergency|acciden\w*|crash\w*|collis\w*|overturn\w*|palat|fire|aag|smoke|"
+    r"injur\w*|medical|chest\s*pain|heart\s*attack|unconscious|faint\w*|bleed\w*|ambulance|"
+    r"brakes?\s*(?:fail\w*|not\s*working|kharab|gone|jammed)|failed\s*brakes?|"
+    r"steering\s*(?:fail\w*|not\s*working|locked)|(?:tyre|tire)\s*(?:burst|blowout|blast)|fuel\s*leak\w*)\b",
     re.IGNORECASE,
 )
 

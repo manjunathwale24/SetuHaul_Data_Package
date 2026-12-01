@@ -28,9 +28,9 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from conversation_graph import build_message_graph
-from brief_scenarios import HANDOFF_FIELDS, revise_eta, shipment_card
+from brief_scenarios import HANDOFF_FIELDS, _normalize_clock, revise_eta, shipment_card
 from guards import guard_answer, to_minutes
-from nvidia_agents import AgentRole, NVIDIAClientError, ask_agent, load_nvidia_env
+from nvidia_agents import AgentRole, NVIDIAClientError, ask_agent, chat_text, load_nvidia_env
 from slot_engine import HOLD_TTL_MIN, HOLDS_SCHEMA, SlotCheck, SlotEngine, hhmm, ts
 from training_agents import AGENTS as TRAINING_AGENTS, respond as training_agent_respond
 
@@ -38,9 +38,9 @@ from training_agents import AGENTS as TRAINING_AGENTS, respond as training_agent
 from self_healing_api import SELF_HEALING_ROUTES  # noqa: E402
 
 from conversation_graph import build_message_graph
-from brief_scenarios import HANDOFF_FIELDS, revise_eta, shipment_card
+from brief_scenarios import HANDOFF_FIELDS, _normalize_clock, revise_eta, shipment_card
 from guards import guard_answer, to_minutes
-from nvidia_agents import AgentRole, NVIDIAClientError, ask_agent, load_nvidia_env
+from nvidia_agents import AgentRole, NVIDIAClientError, ask_agent, chat_text, load_nvidia_env
 from slot_engine import HOLD_TTL_MIN, HOLDS_SCHEMA, SlotCheck, SlotEngine, hhmm, ts
 from training_agents import AGENTS as TRAINING_AGENTS, respond as training_agent_respond
 
@@ -529,24 +529,23 @@ class ApiError(Exception):
         self.http_status, self.body = http_status, {"error": error, **extra}
 
 
-def _clock(h: str, m: str | None, ampm: str | None) -> int:
-    hour, minute = int(h), int(m or 0)
-    if ampm and ampm.lower() == "pm" and hour < 12:
-        hour += 12
-    elif not ampm and hour < 7:
-        hour += 12
-    return hour * 60 + minute
+def _clock(h: str, m: str | None, ampm: str | None) -> int | None:
+    return _normalize_clock(int(h), int(m or 0), ampm)
 
 
 def parse_constraints(text: str) -> tuple[int | None, int | None, str]:
     """(not_before, finish_by, text without those phrases) so revise_eta only sees the arrival time."""
     not_before = finish_by = None
     if m := _FINISH_BY.search(text):
-        finish_by = _clock(*m.groups())
-        text = text[:m.start()] + text[m.end():]
+        parsed = _clock(*m.groups())
+        if parsed is not None:
+            finish_by = parsed
+            text = text[:m.start()] + text[m.end():]
     if m := _NOT_BEFORE.search(text):
-        not_before = _clock(*m.groups())
-        text = text[:m.start()] + text[m.end():]
+        parsed = _clock(*m.groups())
+        if parsed is not None:
+            not_before = parsed
+            text = text[:m.start()] + text[m.end():]
     return not_before, finish_by, text
 
 
@@ -686,7 +685,7 @@ class Service:
 
     def latest_eta(self, sid: str) -> dict[str, Any]:
         row = self.db.execute(
-            "SELECT * FROM service_etas WHERE shipment_id=? ORDER BY reported_min DESC, eta_id DESC LIMIT 1",
+            "SELECT * FROM service_etas WHERE shipment_id=? ORDER BY eta_id DESC LIMIT 1",
             (sid,)).fetchone()
         if row:
             return {"eta": row["eta_min"], "planning_eta": row["planning_eta_min"], "confidence": row["confidence"],
@@ -748,8 +747,8 @@ class Service:
         if self.agent is not None:
             try:
                 raw, source = self.agent(AgentRole.TRIAGE, payload), "agent"
-            except NVIDIAClientError as exc:
-                error = str(exc)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
         guarded, violations = guard_answer(raw, None, payload)
         if driver and guarded.get("verification") == "VERIFIED":
             violations.append("driver report cannot be VERIFIED without independent confirmation")
@@ -763,13 +762,55 @@ class Service:
         if self.agent is not None:
             try:
                 raw, source = self.agent(role, scenario), "agent"
-            except NVIDIAClientError as exc:
-                error = str(exc)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
         if raw is None:
             raw = self._det_agent(role, scenario)
         guarded, violations = guard_answer(raw, None, scenario)
         return {"role": role.value, "source": source, "decision": guarded,
                 "violations": violations, "agent_error": error}
+
+    def _humanize_reply(self, driver_text: str, facts: dict[str, Any], fallback_reply: str) -> str:
+        """Use the live LLM to craft a natural human reply grounded in exact deterministic facts."""
+        if self.agent is None:
+            return fallback_reply
+        system = (
+            "You are a friendly, natural warehouse dispatcher texting a truck driver. "
+            "Reply in 1-2 short, warm, human sentences using ONLY the exact bay names, times, "
+            "and status in the facts JSON. Never invent or change any bay, time, or confirmation status. "
+            "If options are present, include the option numbers (1, 2, 3) clearly so the driver can reply with a number."
+        )
+        try:
+            text = chat_text(
+                system,
+                json.dumps({"driver_message": driver_text, "facts": facts}),
+                temperature=0.35,
+                max_tokens=512,
+                timeout=12.0,
+            )
+            return text or fallback_reply
+        except Exception:
+            return fallback_reply
+
+    def _log_chat(self, driver_id: str | None, who: str, now: int, text: str, meta: str) -> None:
+        if not driver_id:
+            return
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS service_chat_log ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, driver_id TEXT NOT NULL, "
+            "who TEXT NOT NULL, msg_time TEXT NOT NULL, text TEXT NOT NULL, meta TEXT NOT NULL)"
+        )
+        self.db.execute(
+            "INSERT INTO service_chat_log(driver_id, who, msg_time, text, meta) VALUES (?,?,?,?,?)",
+            (driver_id, who, hhmm(now), text, meta),
+        )
+
+    def _slot_label(self, slot_id: str) -> str:
+        row = self.db.execute(
+            "SELECT d.dock_code, sl.slot_start_ts FROM appointment_slots sl JOIN docks d USING(dock_id) WHERE sl.slot_id=?",
+            (slot_id,),
+        ).fetchone()
+        return f"Bay {row['dock_code']} at {row['slot_start_ts'][11:16]}" if row else slot_id
 
     # ----- messages -------------------------------------------------------
     def post_message(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -803,6 +844,11 @@ class Service:
         response.update({"external_id": ext, "thread_id": thread_key, "duplicate": False, "holds_created": 0})
         self.db.execute("INSERT INTO service_messages VALUES (?,?,?,?,?)",
                         (ext, thread_key, sender, now, json.dumps(response)))
+        if is_driver:
+            self._log_chat(sender, "driver", now, text, "Driver")
+            reply_txt = response.get("reply") or response.get("question") or response.get("error") or response.get("status")
+            if reply_txt:
+                self._log_chat(sender, "bot", now, str(reply_txt), f"Assistant ({response.get('status', 'OK')})")
         self.audit(now, sender, "MESSAGE_PROCESSED",
                    {"external_id": ext, "thread": thread_key, "status": response["status"],
                     "shipment_id": response.get("shipment_id")})
@@ -898,6 +944,17 @@ class Service:
                     "eta": revised, "question": question, "ask_whom": "DRIVER", "reply": question, "options": [],
                     "escalation": None, "triage": triage}
 
+        if finish_by is not None and finish_by <= revised["planning_eta"]:
+            question = (f"Your leave-by time ({hhmm(finish_by)}) is before your arrival ETA "
+                        f"({hhmm(revised['planning_eta'])}). What time will you arrive, and by when must you leave?")
+            triage = self.triage({"message": message, "linked": card, "independent_confirmation": []},
+                                 self._answer("CLARIFY", "DRIVER", "UNVERIFIED", question, "finish_by before eta"),
+                                 driver=True)
+            self._save_thread(thread_key, sender, now, shipment_id=sid, awaiting="eta")
+            return {"status": "CLARIFY", "shipment_id": sid, "linked_by": linked_by,
+                    "missing": ["eta", "finish_by"], "eta": revised, "question": question,
+                    "ask_whom": "DRIVER", "reply": question, "options": [], "escalation": None, "triage": triage}
+
         self.db.execute(
             "INSERT INTO service_etas(shipment_id, reported_min, eta_min, planning_eta_min, confidence, source,"
             " external_id, not_before, finish_by) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -952,25 +1009,49 @@ class Service:
         if not offered:
             return None
         options = json.loads(offered)
-        match = re.fullmatch(r"\s*(?:option\s*)?([1-3])(?:\s*(?:please|thanks|thank you))?[.!]?\s*",
-                            text, re.IGNORECASE)
-        accepts = re.fullmatch(r"\s*(?:yes|yeah|yep|okay|ok|please)\s*[.!]?\s*", text, re.IGNORECASE)
-        if match:
-            choice = int(match.group(1))
-        elif accepts and len(options) == 1:
-            choice = 1
-        elif accepts:
-            question = f"Which option should I hold? Please reply with a number from 1 to {len(options)}."
-            self._save_thread(thread_key, sender, now, shipment_id=sid, not_before=not_before,
-                              finish_by=finish_by, offered_options=offered,
-                              awaiting="option")
-            return {"status": "CLARIFY", "shipment_id": sid, "options": options, "question": question,
-                    "reply": question, "ask_whom": "DRIVER", "escalation": None}
-        else:
+        if revise_eta(parse_constraints(text)[2], now, [])["planning_eta"] is not None:
             return None
 
-        if choice > len(options):
+        if re.search(r"\b(?:cancel|nahi|chhod|never\s*mind|skip|drop\s*it|no\s+thanks)\b", text, re.I):
+            self._save_thread(thread_key, sender, now, shipment_id=sid, not_before=not_before,
+                              finish_by=finish_by, offered_options=None, awaiting=None)
+            reply = "Okay, cancelled those options; your current slot stays safe. Tell me your new ETA anytime."
+            return {"status": "CLARIFY", "shipment_id": sid, "options": [], "question": reply,
+                    "reply": reply, "ask_whom": "DRIVER", "escalation": None}
+
+        # Extract candidate selection: explicit numbers (not inside dock codes like D2), ordinals, or dock code
+        cleaned_no_dock = re.sub(r"\bD[1-9]\b", "", text, flags=re.I)
+        nums = [int(n) for n in re.findall(r"\b(\d+)\b", cleaned_no_dock)]
+        ordinals = [
+            (r"\b(?:1st|first|pehla)\b", 1),
+            (r"\b(?:2nd|second|doosra|dusra)\b", 2),
+            (r"\b(?:3rd|third|teesra|tisra)\b", 3),
+        ]
+        ord_picks = [val for pat, val in ordinals if re.search(pat, text, re.I)]
+        dock_hits = [i + 1 for i, o in enumerate(options)
+                     if re.search(rf"\b{re.escape(o['dock'])}\b", text, re.I)]
+        accepts = bool(re.fullmatch(r"\s*(?:yes|yeah|yep|okay|ok|haan|please)\s*[.!]?\s*", text, re.I))
+
+        choice: int | None = None
+        if len(nums) == 1 and not ord_picks and not dock_hits:
+            choice = nums[0]
+        elif len(ord_picks) == 1 and not nums and not dock_hits:
+            choice = ord_picks[0]
+        elif len(dock_hits) == 1 and not nums and not ord_picks:
+            choice = dock_hits[0]
+        elif accepts and len(options) == 1:
+            choice = 1
+        else:
+            question = f"Which option should I hold? Please reply with just a number from 1 to {len(options)}."
+            self._save_thread(thread_key, sender, now, shipment_id=sid, not_before=not_before,
+                              finish_by=finish_by, offered_options=offered, awaiting="option")
+            return {"status": "CLARIFY", "shipment_id": sid, "options": options, "question": question,
+                    "reply": question, "ask_whom": "DRIVER", "escalation": None}
+
+        if choice < 1 or choice > len(options):
             question = f"That option wasn't offered. Please choose a number from 1 to {len(options)}."
+            self._save_thread(thread_key, sender, now, shipment_id=sid, not_before=not_before,
+                              finish_by=finish_by, offered_options=offered, awaiting="option")
             return {"status": "CLARIFY", "shipment_id": sid, "options": options, "question": question,
                     "reply": question, "ask_whom": "DRIVER", "escalation": None}
 
@@ -999,7 +1080,7 @@ class Service:
                 now, sid, eta, "previously offered option", {"message": {"thread_id": thread_key,
                 "sender": sender, "text": text}, "linked": shipment_card(self.engine, sid),
                 "independent_confirmation": []}, actor=sender, persist=True)
-            refreshed["reply"] = "That option was taken before I could hold it. " + refreshed["reply"]
+            refreshed["reply"] = "Someone just grabbed that bay! " + refreshed["reply"]
             return refreshed
 
         self.db.execute(
@@ -1016,8 +1097,14 @@ class Service:
                    {"group": group, "shipment_id": sid, "request_key": f"driver-message:{ext}"})
         self._save_thread(thread_key, sender, now, shipment_id=sid, not_before=eta.get("not_before"),
                           finish_by=eta.get("finish_by"))
-        reply = (f"Option {choice} is held at {current.dock} {hhmm(current.start)} and marked as requested for "
-                 "warehouse approval. It is not confirmed until the warehouse accepts.")
+        reply = self._humanize_reply(
+            text,
+            {"status": "REQUESTED", "shipment_id": sid, "held_bay": current.dock,
+             "start": hhmm(current.start), "unload_ends": hhmm(current.end),
+             "note": "Held for warehouse approval; not confirmed until warehouse accepts."},
+            f"Got it — I've held Bay {current.dock} at {hhmm(current.start)} for you and sent it to the "
+            "warehouse for approval. Hang tight, it's not confirmed until they accept.",
+        )
         return {"status": "REQUESTED", "shipment_id": sid, "group": group, "slot_ids": current.slot_ids,
                 "dock": current.dock, "start": hhmm(current.start), "unload_ends": hhmm(current.end),
                 "options": fresh_options, "question": None, "reply": reply, "escalation": None}
@@ -1075,10 +1162,18 @@ class Service:
             sim_time=hhmm(now)))
 
         if opts:
-            reply = ("These are options, not bookings: " + "; ".join(
-                f"{o['option']}) {o['dock']} {o['start']} (unload done {o['unload_ends']})" for o in opts)
-                + ". Your current booking stays as it is until you pick one; reply with the option number and I'll "
-                  f"hold it for {HOLD_TTL_MIN} minutes while I ask the warehouse.")
+            driver_msg = str((payload.get("message") or {}).get("text") or "")
+            fallback = ("Here are the open bays I can get you into: " + "; ".join(
+                f"{o['option']}) Bay {o['dock']} at {o['start']} (done by {o['unload_ends']})" for o in opts)
+                + f". Just reply with the option number and I'll hold it for {HOLD_TTL_MIN} minutes while I check "
+                  "with the warehouse — your current slot stays safe until then.")
+            reply = self._humanize_reply(
+                driver_msg,
+                {"status": "OPTIONS", "shipment_id": sid, "hold_minutes": HOLD_TTL_MIN,
+                 "options": [{"option": o["option"], "bay": o["dock"], "start": o["start"], "done_by": o["unload_ends"]} for o in opts],
+                 "note": "Options only, not booked yet; current slot stays safe until they pick an option."},
+                fallback,
+            )
             if persist:
                 message = payload.get("message", {})
                 self._save_thread(
@@ -1109,9 +1204,9 @@ class Service:
                             (record["case_id"], sid, now, json.dumps(record)))
             self.audit(now, actor, "ESCALATED", {"case_id": record["case_id"], "shipment_id": sid,
                                                  "owner": record["owner"], "channel": record["channel"]})
-        reply = (f"I can't find a safe slot for your load from {hhmm(eta['planning_eta'])}. I've recorded an "
-                 f"escalation for {record['owner'].split(' (')[0]}. Contact SetuHaul dispatch to coordinate "
-                 f"before {record['deadline']}; please don't come to the gate before a coordinator confirms.")
+        reply = (f"I don't see an open bay around {hhmm(eta['planning_eta'])}, so I've flagged "
+                 f"{record['owner'].split(' (')[0]} to help sort this out. Please check in with dispatch "
+                 f"before {record['deadline']} and hold off coming to the gate until they confirm.")
         triage = self.triage(payload, self._answer("ESCALATE", "COORDINATOR", "UNVERIFIED", None,
                                                    "no feasible slot"), driver=True)
         triage_decision = {"role": "triage", "source": triage["source"], "decision": triage["answer"],
@@ -1273,27 +1368,49 @@ class Service:
                                   (sid,)).fetchone()
             ok, detail = self.engine.confirm(
                 sid, group, eta, now=now, warehouse_ref=ref, not_before=not_before, finish_by=finish_by)
+            driver_id = self.shipment(sid).get("driver_id")
+            slot_desc = self._slot_label(first)
             if not ok:
                 self.audit(now, actor, "CONFIRM_REJECTED", {"group": group, "shipment_id": sid, "reason": detail})
+                self._log_chat(
+                    driver_id, "bot", now,
+                    f"Warehouse couldn't approve {slot_desc} for {sid} ({detail}). Reply with your ETA for fresh options.",
+                    f"Warehouse ({actor})",
+                )
                 raise ApiError(409, "confirmation rejected after re-check", status="REJECTED", reasons=[detail])
             if old:
                 self.engine.release_confirmed_holds(sid, old["slot_id"])
             self.audit(now, actor, "APPOINTMENT_CONFIRMED",
                        {"group": group, "shipment_id": sid, "appointment_id": detail, "warehouse_ref": ref,
                         "replaced_appointment_id": old["appointment_id"] if old else None})
+            self._log_chat(
+                driver_id, "bot", now,
+                f"Approved! Your booking for {sid} is confirmed at {slot_desc} (Ref: {ref}).",
+                f"Warehouse ({actor})",
+            )
+            EVENT_BUS.publish({"type": "board_updated", "shipment_id": sid, "group": group, "appointment_id": detail})
             return 200, {"status": "CONFIRMED", "group": group, "shipment_id": sid, "appointment_id": detail,
                          "replaced_appointment_id": old["appointment_id"] if old else None,
                          "reply": f"Confirmed, warehouse ref {ref}."}
 
     def release_hold(self, group: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         now = parse_now(body.get("now"))
+        actor = body.get("actor", "DRIVER")
         with self.lock:
             self.tick(now)
             rows = self._group(group)
+            sid, first = rows[0]["shipment_id"], rows[0]["slot_id"]
             changed = self.engine.release_hold(group, now)
             if changed:
-                self.audit(now, body.get("actor", "DRIVER"), "HOLD_RELEASED",
-                           {"group": group, "shipment_id": rows[0]["shipment_id"], "rows": changed})
+                self.audit(now, actor, "HOLD_RELEASED",
+                           {"group": group, "shipment_id": sid, "rows": changed})
+                driver_id = self.shipment(sid).get("driver_id")
+                slot_desc = self._slot_label(first)
+                if actor == "DRIVER":
+                    msg = f"Hold released for {slot_desc} ({sid}). Tell me your new ETA whenever ready."
+                else:
+                    msg = f"Rejected by warehouse: hold for {slot_desc} ({sid}) was released. Reply with your ETA for other open bays."
+                self._log_chat(driver_id, "bot", now, msg, f"Warehouse ({actor})")
                 return 200, {"status": "RELEASED", "group": group}
             state = self._group(group)[0]["state"]
             if state == "CONFIRMED":
@@ -1318,6 +1435,61 @@ class Service:
                        {"appointment_id": apt_id, "shipment_id": row["shipment_id"], "slot_id": row["slot_id"],
                         "reason": reason, "holds_freed": freed})
             return 200, {"status": "RELEASED", "appointment_id": apt_id, "slot_id": row["slot_id"]}
+
+    def resolve_escalation(self, case_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        now = parse_now(body.get("now"))
+        action = str(body.get("action") or "advise").lower()
+        actor = str(body.get("actor") or "Anita Joshi").strip() or "Anita Joshi"
+        with self.lock:
+            self.tick(now)
+            row = self.db.execute("SELECT * FROM service_escalations WHERE case_id=?", (case_id,)).fetchone()
+            if row is None:
+                raise ApiError(404, f"unknown escalation {case_id}")
+            rec = json.loads(row["record"])
+            sid = rec.get("shipment_id")
+            driver_id = rec.get("driver_id") or (self.shipment(sid).get("driver_id") if sid else None)
+
+            if action == "approve_exception":
+                if not sid:
+                    raise ApiError(400, "escalation has no linked shipment for slot assignment")
+                eta_str = ((rec.get("constraints") or {}).get("planning_eta"))
+                eta_min = to_minutes(eta_str) if eta_str else self.latest_eta(sid)["planning_eta"]
+                slot_id = body.get("slot_id")
+                if not slot_id:
+                    checks = self.engine.check(sid, eta_min, now=now, allow_rule005=True)
+                    pick = next((c for c in checks if c.feasible), None)
+                    if pick is None:
+                        raise ApiError(409, "no compatible slot available even with RULE005 override")
+                    slot_id = pick.slot_ids[0]
+                ref = str(body.get("warehouse_ref") or f"EXC-{case_id[-6:]}").strip() or f"EXC-{case_id[-6:]}"
+                ok, detail = self.engine.assign_exception(sid, slot_id, eta_min, now=now, warehouse_ref=ref)
+                if not ok:
+                    raise ApiError(409, f"exception approval rejected: {detail}")
+                slot_desc = self._slot_label(slot_id)
+                rec["delivery_status"] = "RESOLVED"
+                rec["resolution"] = {"action": "approve_exception", "slot_id": slot_id, "appointment_id": detail,
+                                     "warehouse_ref": ref, "actor": actor, "resolved_at": hhmm(now)}
+                self.db.execute("UPDATE service_escalations SET record=? WHERE case_id=?",
+                                (json.dumps(rec), case_id))
+                self.audit(now, actor, "ESCALATION_APPROVED",
+                           {"case_id": case_id, "shipment_id": sid, "slot_id": slot_id, "appointment_id": detail,
+                            "warehouse_ref": ref})
+                self._log_chat(
+                    driver_id, "bot", now,
+                    f"Exception approved by {actor}! Your booking for {sid} is confirmed at {slot_desc} (Ref: {ref}).",
+                    f"Coordinator ({actor})",
+                )
+                EVENT_BUS.publish({"type": "board_updated", "shipment_id": sid, "appointment_id": detail})
+                return 200, {"status": "RESOLVED", "case_id": case_id, "appointment_id": detail,
+                             "slot_id": slot_id, "warehouse_ref": ref}
+
+            note = str(body.get("note") or "Dispatch reviewed your case. Hold in safe area until confirmed.").strip()
+            rec["delivery_status"] = "RESOLVED"
+            rec["resolution"] = {"action": action, "note": note, "actor": actor, "resolved_at": hhmm(now)}
+            self.db.execute("UPDATE service_escalations SET record=? WHERE case_id=?", (json.dumps(rec), case_id))
+            self.audit(now, actor, "ESCALATION_RESOLVED", {"case_id": case_id, "shipment_id": sid, "note": note})
+            self._log_chat(driver_id, "bot", now, f"Dispatch update ({actor}): {note}", f"Coordinator ({actor})")
+            return 200, {"status": "RESOLVED", "case_id": case_id, "note": note}
 
     def board(self, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
         now = parse_now(query.get("now"))
@@ -1369,13 +1541,21 @@ class Service:
                 docks.append({
                     "dock": dock["dock_code"],
                     "type": dock["dock_type"],
-                    "slots": [{
-                        "slot_id": slot["slot_id"],
-                        "start": to_minutes(slot["slot_start_ts"]),
-                        "end": to_minutes(slot["slot_end_ts"]),
-                        "state": board[slot["slot_id"]][0].rstrip("!"),
-                        "shipment_id": board[slot["slot_id"]][1] or None,
-                    } for slot in slots],
+                    "slots": [
+                        (lambda st, sid, s_end: {
+                            "slot_id": slot["slot_id"],
+                            "start": to_minutes(slot["slot_start_ts"]),
+                            "end": s_end,
+                            "state": "FREE" if (s_end <= now and st in ("BOOKED", "WIP")) else st,
+                            "shipment_id": None if (s_end <= now and st in ("BOOKED", "WIP")) else (sid or None),
+                            "departed_shipment_id": sid if (s_end <= now and st in ("BOOKED", "WIP") and sid) else None,
+                        })(
+                            board[slot["slot_id"]][0].rstrip("!"),
+                            board[slot["slot_id"]][1],
+                            to_minutes(slot["slot_end_ts"]),
+                        )
+                        for slot in slots
+                    ],
                     "events": [{
                         "type": event["event_type"],
                         "start": event["event_start_ts"][11:16],
@@ -1452,15 +1632,65 @@ class Service:
                 "alerts": sum(item["priority_code"] == "CRITICAL" for item in shipments)
                     + sum(item["state"] == "BLOCKED" for dock in docks for item in dock["slots"]),
             }
+            driver_chats: dict[str, list[dict[str, str]]] = {d: [] for d in ("DRV001", "DRV002", "DRV003", "DRV006")}
+            for row in self.db.execute(
+                """SELECT t.driver_id, m.sender_type, m.message_ts, m.message_text
+                   FROM chat_messages m JOIN chat_threads t USING (thread_id)
+                   WHERE t.driver_id IN ('DRV001', 'DRV002', 'DRV003', 'DRV006') AND m.is_duplicate=0
+                   ORDER BY m.message_ts ASC"""
+            ):
+                driver_chats[row["driver_id"]].append({
+                    "who": "driver" if row["sender_type"] == "DRIVER" else "bot",
+                    "time": row["message_ts"][11:16],
+                    "text": row["message_text"],
+                    "meta": "Driver" if row["sender_type"] == "DRIVER" else "Assistant",
+                })
+            has_chat_log = self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='service_chat_log'"
+            ).fetchone()
+            if has_chat_log:
+                for row in self.db.execute(
+                    """SELECT driver_id, who, msg_time, text, meta FROM service_chat_log
+                       WHERE driver_id IN ('DRV001', 'DRV002', 'DRV003', 'DRV006')
+                       ORDER BY id ASC"""
+                ):
+                    driver_chats[row["driver_id"]].append({
+                        "who": row["who"],
+                        "time": row["msg_time"],
+                        "text": row["text"],
+                        "meta": row["meta"],
+                    })
+
+            escalations = []
+            for row in self.db.execute(
+                "SELECT case_id, shipment_id, created_min, record FROM service_escalations ORDER BY rowid DESC LIMIT 30"
+            ):
+                rec = json.loads(row["record"])
+                if rec.get("delivery_status") == "RESOLVED":
+                    continue
+                override_options = []
+                sid = rec.get("shipment_id")
+                if sid:
+                    eta_str = (rec.get("constraints") or {}).get("planning_eta")
+                    eta_min = to_minutes(eta_str) if eta_str else self.latest_eta(sid)["planning_eta"]
+                    override_options = [
+                        {"slot_id": c.slot_ids[0], "dock": c.dock, "start": hhmm(c.start), "unload_ends": hhmm(c.end)}
+                        for c in self.engine.check(sid, eta_min, now=now, allow_rule005=True) if c.feasible
+                    ][:3]
+                rec["override_options"] = override_options
+                escalations.append(rec)
+
             return 200, {
                 "now": hhmm(now),
                 "facility": "FAC-JAI-01",
-                "mode": "SIMULATION",
+                "mode": "LIVE",
                 "counts": counts,
                 "docks": docks,
                 "shipments": shipments,
                 "holds": holds,
+                "escalations": escalations,
                 "activity": activities,
+                "driver_chats": driver_chats,
                 "training_agents": TRAINING_AGENTS,
             }
 
@@ -1597,6 +1827,7 @@ ROUTES = [
     ("POST", re.compile(r"/holds/([^/]+)/request"), lambda s, m, b, q: s.request_hold(m[0], b)),
     ("POST", re.compile(r"/holds/([^/]+)/confirm"), lambda s, m, b, q: s.confirm_hold(m[0], b)),
     ("POST", re.compile(r"/holds/([^/]+)/release"), lambda s, m, b, q: s.release_hold(m[0], b)),
+    ("POST", re.compile(r"/escalations/([^/]+)/resolve"), lambda s, m, b, q: s.resolve_escalation(m[0], b)),
     ("POST", re.compile(r"/appointments/([^/]+)/release"), lambda s, m, b, q: s.release_appointment(m[0], b)),
     ("GET", re.compile(r"/shipments/([^/]+)/options"), lambda s, m, b, q: s.get_options(m[0], q)),
     ("GET", re.compile(r"/board"), lambda s, m, b, q: s.board(q)),
@@ -1620,8 +1851,8 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "SetuHaulService/1.0"
 
-        def _serve_dashboard(self) -> None:
-            page = Path(__file__).with_name("dashboard.html").read_bytes()
+        def _serve_html(self, filename: str) -> None:
+            page = Path(__file__).with_name(filename).read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(page)))
@@ -1629,14 +1860,14 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(page)
 
+        def _serve_dashboard(self) -> None:
+            self._serve_html("dashboard.html")
+
         def _serve_deployment_dashboard(self) -> None:
-            page = Path(__file__).with_name("deployment_dashboard.html").read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(page)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(page)
+            self._serve_html("deployment_dashboard.html")
+
+        def _serve_simulation(self) -> None:
+            self._serve_html("simulation.html")
 
         def _dispatch(self, method: str) -> None:
             url = urlparse(self.path)
@@ -1684,9 +1915,21 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/deployment":
                 try:
-                    self._serve_deployment_dashboard()
+                    self._serve_html("deployment_dashboard.html")
                 except OSError:
                     self.send_error(500, "deployment dashboard asset unavailable")
+                return
+            if path == "/uat":
+                try:
+                    self._serve_html("uat.html")
+                except OSError:
+                    self.send_error(500, "uat asset unavailable")
+                return
+            if path == "/simulation":
+                try:
+                    self._serve_html("simulation.html")
+                except OSError:
+                    self.send_error(500, "simulation asset unavailable")
                 return
             if path == "/stream":
                 try:

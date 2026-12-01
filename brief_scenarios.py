@@ -75,19 +75,63 @@ HANDOFF_FIELDS = ("case_id", "shipment_id", "driver_id", "facility_id", "reason"
 # ---------------------------------------------------------------------------
 # D3: revised ETA and confidence
 # ---------------------------------------------------------------------------
+def _normalize_clock(h: int, m: int, ampm: str | None = None, *, force_pm: bool = False) -> int | None:
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        return None
+    if ampm:
+        if not (1 <= h <= 12):
+            return None
+        tag = ampm.lower()
+        if tag == "pm" and h < 12:
+            h += 12
+        elif tag == "am" and h == 12:
+            h = 0
+    elif force_pm and h < 12:
+        h += 12
+    elif h < 7:
+        h += 12
+    return h * 60 + m
+
+
 def revise_eta(text: str, sent_at: int, history: list[tuple[int, str]]) -> dict[str, Any]:
-    """Planning ETA rule. Clock time -> HIGH, unless it moved >30 min from the last report
+    """Planning ETA rule. Clock time -> HIGH, unless hedged or moved >30 min from the last report
     (MEDIUM, +15 min buffer). Relative ('late by one hour') or a range -> LOW: the agent asks
     before planning. history = [(eta_min, confidence)] oldest first."""
-    clock = re.findall(r"\b(\d{1,2})[:.](\d{2})\b", text)
     rng = re.search(r"between\s+\d{1,2}[:.]\d{2}\s+and\s+\d{1,2}[:.]\d{2}", text, re.I)
     relative = re.search(r"late by\s+(one|an|\d+)\s*(hour|hr|minutes?|min)", text, re.I)
-    if clock and not rng:
-        h, m = map(int, clock[-1])
-        if h < 7 and "pm" not in text.lower():
-            h += 12
-        eta = h * 60 + m
-        if re.search(r"\b(around|about|approx|maybe|roughly)\b", text, re.I):
+    hedged = bool(re.search(r"\b(around|about|approx|maybe+\w*|roughly|lagbhag)\b|\b\d{1,2}\s*ish\b", text, re.I))
+
+    valid_clocks: list[int] = []
+    if not rng:
+        for h_s, m_s, ampm in re.findall(
+            r"\b(\d{1,2})[:.](\d{2})(?:\s*(am|pm))?\b(?!\s*(?:tons?|kgs?|mt|kms?|rs|inr|rupees?|%|liters?|litres?)\b)",
+            text,
+            re.I,
+        ):
+            eta_m = _normalize_clock(int(h_s), int(m_s), ampm)
+            if eta_m is not None:
+                valid_clocks.append(eta_m)
+
+        # Casual / Hinglish / 4-digit military fallback when no colon/dot clock matched
+        if not valid_clocks:
+            for h_s, m_s in re.findall(
+                r"\b(?:eta+|at|by|reach(?:ing)?|around)\s*(\d{2})(\d{2})(?:\s*hrs?)?\b", text, re.I
+            ):
+                eta_m = _normalize_clock(int(h_s), int(m_s))
+                if eta_m is not None:
+                    valid_clocks.append(eta_m)
+        if not valid_clocks:
+            evening_hint = bool(re.search(r"\b(?:sham|shaam|evening|night|raat)\b", text, re.I))
+            for h_s, tag in re.findall(r"\b(\d{1,2})\s*(am|pm|baje|ish)\b", text, re.I):
+                t_low = tag.lower()
+                ampm = t_low if t_low in ("am", "pm") else None
+                eta_m = _normalize_clock(int(h_s), 0, ampm, force_pm=(evening_hint and t_low == "baje"))
+                if eta_m is not None:
+                    valid_clocks.append(eta_m)
+
+    if valid_clocks and not rng:
+        eta = valid_clocks[-1]
+        if hedged:
             return {"eta": eta, "confidence": "MEDIUM", "planning_eta": eta + 15,
                     "rule": f"hedged clock time ('around {hhmm(eta)}') -> MEDIUM, +15 min buffer"}
         if history and abs(eta - history[-1][0]) > 30:

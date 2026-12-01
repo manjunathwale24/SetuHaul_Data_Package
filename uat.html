@@ -1,0 +1,964 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SetuHaul · E2E Testing Workspace</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c1017;
+      --panel: #151b26;
+      --line: #283243;
+      --muted: #8b98ad;
+      --text: #edf2f7;
+      --lime: #c6f36a;
+      --cyan: #64d9e7;
+      --amber: #ffbf69;
+      --red: #ff7583;
+      --green: #4ade80;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+      font-size: 13px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+
+    /* ── TOP BAR ── */
+    #topbar {
+      display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+      background: var(--panel); border-bottom: 1px solid var(--line);
+      flex-shrink: 0; flex-wrap: wrap;
+    }
+    #topbar .brand { font-size: 15px; font-weight: 700; color: var(--lime); flex-shrink: 0; }
+    #topbar .sep { color: var(--line); flex-shrink: 0; }
+    #topbar .title { font-size: 12px; color: var(--muted); flex-shrink: 0; }
+    .nav { display: flex; gap: 6px; flex-wrap: wrap; }
+    .nav a {
+      padding: 5px 10px; border-radius: 7px; border: 1px solid var(--line);
+      background: transparent; color: var(--muted); text-decoration: none; font-size: 11px; font-weight: 600;
+      transition: color .15s, border-color .15s;
+    }
+    .nav a:hover { color: var(--text); border-color: var(--muted); }
+    .nav a.active { border-color: var(--lime); color: var(--lime); }
+    .spacer { flex: 1; }
+    #clock { font-size: 11px; color: var(--cyan); font-variant-numeric: tabular-nums; }
+    #health-badge {
+      font-size: 10px; padding: 3px 8px; border-radius: 20px;
+      border: 1px solid var(--line); background: #1a2535;
+    }
+    #health-badge.ok { border-color: var(--green); color: var(--green); }
+    #health-badge.err { border-color: var(--red); color: var(--red); }
+    .tester-wrap { display: flex; align-items: center; gap: 6px; }
+    .tester-wrap label { font-size: 11px; color: var(--muted); }
+    .tester-wrap input {
+      padding: 4px 8px; border-radius: 7px; border: 1px solid var(--line);
+      background: #0e141f; color: var(--text); font-size: 11px; width: 130px;
+    }
+    #btn-export {
+      padding: 5px 11px; border-radius: 7px; border: 1px solid var(--lime);
+      background: #c6f36a14; color: var(--lime); font-size: 11px; font-weight: 700;
+      cursor: pointer; white-space: nowrap;
+    }
+
+    /* ── THREE-COLUMN WORKSPACE ── */
+    #workspace {
+      flex: 1; display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 0;
+      overflow: hidden;
+    }
+    .panel {
+      display: flex; flex-direction: column;
+      border-right: 1px solid var(--line);
+      overflow: hidden;
+    }
+    .panel:last-child { border-right: none; }
+    .panel-header {
+      padding: 10px 14px; border-bottom: 1px solid var(--line);
+      background: #111820; flex-shrink: 0;
+    }
+    .panel-header h2 { font-size: 13px; font-weight: 700; }
+    .panel-header .hint { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .panel-body { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+
+    /* ── WATCH LOG ── */
+    #log-bar {
+      border-top: 1px solid var(--line); background: #0a0f17;
+      flex-shrink: 0; display: flex; flex-direction: column;
+    }
+    #log-toggle {
+      display: flex; align-items: center; gap: 8px; padding: 6px 14px;
+      cursor: pointer; font-size: 11px; color: var(--muted); user-select: none;
+      border: none; background: transparent; text-align: left; width: 100%;
+    }
+    #log-toggle:hover { color: var(--text); }
+    #log-entries {
+      max-height: 110px; overflow-y: auto; padding: 0 14px 8px;
+      display: none; font-size: 10px; font-family: ui-monospace, monospace;
+      color: var(--muted);
+    }
+    #log-entries.open { display: block; }
+    .log-row { padding: 1px 0; }
+    .log-row.out { color: #6b8cad; }
+    .log-row.in  { color: var(--cyan); }
+    .log-row.err { color: var(--red); }
+
+    /* ── DRIVER WINDOW (panel 1) ── */
+    .driver-select-bar {
+      display: flex; gap: 6px; flex-wrap: wrap;
+    }
+    .driver-tab {
+      padding: 5px 10px; border-radius: 7px; border: 1px solid var(--line);
+      background: transparent; color: var(--muted); font-size: 11px; font-weight: 700;
+      cursor: pointer; transition: all .15s;
+    }
+    .driver-tab.active {
+      border-color: var(--cyan); color: var(--cyan); background: #64d9e714;
+    }
+    #driver-status {
+      padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line);
+      background: #111820; font-size: 11px; color: var(--muted); flex-shrink: 0;
+    }
+    #driver-status.confirmed { border-color: var(--green); color: var(--green); background: #14532d33; }
+    #driver-status.pending { border-color: var(--amber); color: var(--amber); background: #451a0333; }
+    .chat-scroll {
+      flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
+    }
+    .bubble {
+      max-width: 85%; padding: 8px 11px; border-radius: 10px; line-height: 1.5;
+      font-size: 12px;
+    }
+    .bubble.driver {
+      align-self: flex-end; background: #1d3a5c; border-bottom-right-radius: 2px;
+    }
+    .bubble.bot {
+      align-self: flex-start; background: #1d2738; border-bottom-left-radius: 2px; color: var(--cyan);
+    }
+    .bubble .meta { font-size: 10px; color: var(--muted); margin-top: 4px; }
+    .msg-input-row {
+      display: flex; gap: 6px; padding-top: 6px; border-top: 1px solid var(--line); flex-shrink: 0;
+    }
+    .msg-input-row textarea {
+      flex: 1; padding: 8px; border-radius: 8px; border: 1px solid var(--line);
+      background: #0e141f; color: var(--text); font-size: 12px; resize: none;
+      font-family: inherit; height: 56px;
+    }
+    .msg-input-row textarea:focus-visible { outline: 2px solid var(--cyan); }
+    .btn {
+      padding: 7px 13px; border-radius: 8px; border: 1px solid var(--line);
+      background: #1d2738; color: var(--text); font-size: 12px; font-weight: 700; cursor: pointer;
+      white-space: nowrap; transition: all .15s;
+    }
+    .btn:hover { border-color: var(--muted); }
+    .btn.primary { background: var(--cyan); color: #0c1017; border-color: var(--cyan); }
+    .btn.primary:hover { background: #8de8f0; }
+    .btn.approve { background: #14532d; color: var(--green); border-color: #16a34a; }
+    .btn.approve:hover { background: #166534; }
+    .btn.reject { background: #450a0a; color: var(--red); border-color: #dc2626; }
+    .btn.reject:hover { background: #7f1d1d; }
+
+    /* ── HOLDS WINDOW (panel 2) ── */
+    .hold-card {
+      background: #1a2535; border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .hold-card.requested { border-color: var(--amber); }
+    .hold-card.confirmed { border-color: var(--green); }
+    .hold-card.released { border-color: var(--muted); opacity: .6; }
+    .hold-card.escalated { border-color: var(--red); }
+    .badge-escalated { border-color: var(--red); color: var(--red); }
+    .hold-info { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; font-size: 11px; }
+    .hold-info .lbl { color: var(--muted); }
+    .hold-info .val { font-weight: 700; }
+    .hold-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .wh-ref-input {
+      flex: 1; min-width: 90px; padding: 5px 8px; border-radius: 7px;
+      border: 1px solid var(--line); background: #0e141f; color: var(--text); font-size: 11px;
+    }
+    .hold-status-badge {
+      display: inline-block; padding: 2px 7px; border-radius: 20px;
+      font-size: 10px; font-weight: 700; border: 1px solid var(--line);
+    }
+    .badge-requested { border-color: var(--amber); color: var(--amber); }
+    .badge-confirmed { border-color: var(--green); color: var(--green); }
+    .badge-released  { border-color: var(--muted); color: var(--muted); }
+    .empty-state { color: var(--muted); font-size: 12px; text-align: center; padding: 24px 0; }
+
+    /* ── DOCK PAPER (panel 3) ── */
+    .dock-card {
+      background: #1a2535; border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+    }
+    .dock-card-header {
+      display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;
+    }
+    .dock-name { font-size: 13px; font-weight: 700; }
+    .dock-status { font-size: 10px; padding: 2px 7px; border-radius: 20px; border: 1px solid var(--line); }
+    .status-free  { border-color: var(--lime); color: var(--lime); }
+    .status-booked { border-color: var(--cyan); color: var(--cyan); }
+    .status-held  { border-color: var(--amber); color: var(--amber); }
+    .status-blocked { border-color: var(--red); color: var(--red); }
+    .checklist { list-style: none; display: flex; flex-direction: column; gap: 5px; margin-bottom: 8px; }
+    .checklist li { display: flex; align-items: flex-start; gap: 7px; font-size: 11px; }
+    .checklist input[type=checkbox] { margin-top: 1px; accent-color: var(--lime); flex-shrink: 0; }
+    .signoff-row { display: flex; gap: 6px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+    .signoff-row input {
+      flex: 1; min-width: 80px; padding: 5px 8px; border-radius: 7px;
+      border: 1px solid var(--line); background: #0e141f; color: var(--text); font-size: 11px;
+    }
+    .signoff-label { font-size: 10px; color: var(--muted); flex-shrink: 0; }
+    .signoff-ts { font-size: 10px; color: var(--muted); margin-top: 4px; }
+
+    /* scrollbar */
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 3px; }
+  </style>
+</head>
+<body>
+
+<!-- TOP BAR -->
+<div id="topbar">
+  <span class="brand">SetuHaul</span>
+  <span class="sep">|</span>
+  <span class="title">E2E Testing Workspace</span>
+  <nav class="nav">
+    <a href="/dashboard">Dashboard</a>
+    <a href="/uat" class="active">UAT</a>
+    <a href="/deployment">Deployment</a>
+  </nav>
+  <div class="spacer"></div>
+  <span id="clock">--:--</span>
+  <span id="health-badge">checking…</span>
+  <div class="tester-wrap">
+    <label for="tester-name">Tester</label>
+    <input id="tester-name" type="text" placeholder="Your name">
+  </div>
+  <button id="btn-export">⬇ Export Report</button>
+</div>
+
+<!-- 3-PANEL WORKSPACE -->
+<div id="workspace">
+
+  <!-- ── PANEL 1: DRIVER MESSAGES ── -->
+  <div class="panel" id="panel-driver">
+    <div class="panel-header">
+      <h2>🚛 Driver Message Window</h2>
+      <div class="hint">Pick a driver, type a message, hit Send</div>
+    </div>
+    <div class="panel-body">
+      <!-- driver tabs -->
+      <div class="driver-select-bar" id="driver-tabs">
+        <button class="driver-tab active" data-drv="DRV001" data-shp="SHP1017">DRV001</button>
+        <button class="driver-tab" data-drv="DRV002" data-shp="SHP1002">DRV002</button>
+        <button class="driver-tab" data-drv="DRV006" data-shp="SHP1021">DRV006</button>
+        <button class="driver-tab" data-drv="DRV003" data-shp="SHP1003">DRV003</button>
+      </div>
+      <div id="driver-status">Loading booking status…</div>
+      <!-- chat bubbles -->
+      <div class="chat-scroll" id="chat-scroll"></div>
+      <!-- input -->
+      <div class="msg-input-row">
+        <textarea id="msg-text" placeholder="Type a message as the driver…" rows="2"></textarea>
+        <button class="btn primary" id="btn-send">Send</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── PANEL 2: HOLDS / ACCEPTANCE ── -->
+  <div class="panel" id="panel-holds">
+    <div class="panel-header">
+      <h2>🏭 Acceptance &amp; Approval Window</h2>
+      <div class="hint">Approve or reject bay holds raised by drivers</div>
+    </div>
+    <div class="panel-body" id="holds-body">
+      <div class="empty-state" id="holds-empty">No pending holds right now — send driver messages to trigger a hold request</div>
+    </div>
+  </div>
+
+  <!-- ── PANEL 3: DOCK REQUIREMENTS ── -->
+  <div class="panel" id="panel-docks">
+    <div class="panel-header">
+      <h2>📋 Dock Requirements Paper</h2>
+      <div class="hint">Fill the per-dock checklist after each test step</div>
+    </div>
+    <div class="panel-body" id="docks-body">
+      <div class="empty-state">Loading dock status…</div>
+    </div>
+  </div>
+
+</div>
+
+<!-- WATCH LOG -->
+<div id="log-bar">
+  <button id="log-toggle" onclick="toggleLog()">▶ Watch log <span id="log-count" style="color:var(--cyan)">0</span> calls — click to expand</button>
+  <div id="log-entries"></div>
+</div>
+
+<script>
+/* ======================================================
+   STATE
+   ====================================================== */
+const API = '';               // same origin
+const DRIVERS = {
+  DRV001: { shipment: 'SHP1017' },
+  DRV002: { shipment: 'SHP1002' },
+  DRV006: { shipment: 'SHP1021' },
+  DRV003: { shipment: 'SHP1003' },
+};
+const DOCKS = ['D1','D2','D3','D4','D5','D6'];
+const CHECKLIST_ITEMS = [
+  'Bay physically clear and accessible',
+  'Dock equipment operational (leveller / seals)',
+  'Safety signage confirmed',
+  'Temperature check completed (if refrigerated load)',
+];
+
+let selectedDriver = 'DRV001';
+let chatHistory = {};         // { DRV001: [{role, text, ts}] }
+let holdActions = {};         // { group: { status, wh_ref, actor, ts } } — local tracking
+let logCount = 0;
+let dockTime = null;          // current dock clock string "HH:MM"
+
+Object.keys(DRIVERS).forEach(d => { chatHistory[d] = []; });
+
+/* ======================================================
+   UTILITIES
+   ====================================================== */
+function dockNow() {
+  if (dockTime) return dockTime;
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+}
+
+function appendLog(dir, text) {
+  logCount++;
+  document.getElementById('log-count').textContent = logCount;
+  const el = document.getElementById('log-entries');
+  const row = document.createElement('div');
+  row.className = `log-row ${dir}`;
+  const ts = new Date().toLocaleTimeString('en-GB', { hour12: false });
+  row.textContent = `[${ts}] ${text}`;
+  el.appendChild(row);
+  el.scrollTop = el.scrollHeight;
+  // keep last 200 lines
+  while (el.children.length > 200) el.removeChild(el.firstChild);
+}
+
+async function apiFetch(method, path, body) {
+  const opts = { method, headers: { 'Content-Type': 'application/json' } };
+  if (body !== undefined) opts.body = JSON.stringify(body);
+  appendLog('out', `→ ${method} ${path}${body ? ' ' + JSON.stringify(body) : ''}`);
+  try {
+    const r = await fetch(API + path, opts);
+    const json = await r.json().catch(() => ({}));
+    appendLog('in', `← ${r.status} ${path.split('?')[0]} ${JSON.stringify(json).slice(0,160)}`);
+    return { ok: r.ok, status: r.status, data: json };
+  } catch(e) {
+    appendLog('err', `✗ ${path}: ${e.message}`);
+    return { ok: false, status: 0, data: {} };
+  }
+}
+
+function toggleLog() {
+  const el = document.getElementById('log-entries');
+  const btn = document.getElementById('log-toggle');
+  el.classList.toggle('open');
+  btn.textContent = (el.classList.contains('open') ? '▼' : '▶') +
+    ` Watch log `;
+  const cnt = document.createElement('span');
+  cnt.id = 'log-count';
+  cnt.style.color = 'var(--cyan)';
+  cnt.textContent = logCount;
+  btn.appendChild(cnt);
+  btn.appendChild(document.createTextNode(' calls — click to ' + (el.classList.contains('open') ? 'collapse' : 'expand')));
+}
+
+/* ======================================================
+   HEALTH CHECK
+   ====================================================== */
+async function checkHealth() {
+  const r = await apiFetch('GET', '/health');
+  const badge = document.getElementById('health-badge');
+  if (r.ok && r.data.status === 'ok') {
+    badge.className = 'ok';
+    badge.textContent = `✓ Live${r.data.live_agent ? ' · AI' : ''}`;
+  } else {
+    badge.className = 'err';
+    badge.textContent = '✗ Service down';
+  }
+}
+
+/* ======================================================
+   CLOCK
+   ====================================================== */
+function updateClock() {
+  const d = new Date();
+  dockTime = `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+  document.getElementById('clock').textContent = `🕐 ${dockTime}`;
+}
+
+/* ======================================================
+   DRIVER CHAT — PANEL 1
+   ====================================================== */
+const pendingChats = {};      // { DRV001: [{role, text, ts, pending?}] }
+const localErrors = {};       // { DRV001: [{role, text, ts}] }
+let slotIndex = {};           // { slot_id: { dock, start, end, state, shipment_id } }
+let docksInitialized = false;
+
+function fmtMin(m) {
+  if (typeof m !== 'number' || Number.isNaN(m)) return '—';
+  return `${String(Math.floor(m / 60)).padStart(2,'0')}:${String(m % 60).padStart(2,'0')}`;
+}
+
+let lastActivityData = null;
+
+function renderDriverStatus() {
+  const el = document.getElementById('driver-status');
+  if (!el) return;
+  const shpId = DRIVERS[selectedDriver]?.shipment;
+  const ship = (lastActivityData?.shipments || []).find(s => s.shipment_id === shpId || s.driver_id === selectedDriver);
+  const hold = (lastActivityData?.holds || []).find(h => h.driver_id === selectedDriver || h.shipment_id === shpId);
+  el.className = '';
+  if (hold && (hold.state === 'REQUESTED' || hold.state === 'HELD')) {
+    const firstSlot = slotIndex[(hold.slot_ids || [])[0]];
+    const dock = firstSlot ? `Bay ${firstSlot.dock} at ${fmtMin(firstSlot.start)}` : (hold.slot_ids || []).join(',');
+    el.className = 'pending';
+    el.textContent = `${shpId || selectedDriver} · Waiting warehouse approval (${dock}, expires ${hold.expires_at || '—'})`;
+  } else if (ship && ship.appointment_status === 'CONFIRMED') {
+    el.className = 'confirmed';
+    el.textContent = `✓ ${ship.shipment_id} · Confirmed: Bay ${ship.dock_code || '—'} at ${ship.slot_start || '—'} (ETA ${ship.eta || '—'})`;
+  } else if (ship) {
+    el.textContent = `${ship.shipment_id} · Status: ${ship.appointment_status || 'UNBOOKED'} · ETA ${ship.eta || '—'}`;
+  } else {
+    el.textContent = `${selectedDriver} · ${shpId || 'No active load'}`;
+  }
+}
+
+function renderDriverTabs() {
+  document.querySelectorAll('.driver-tab').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.drv === selectedDriver);
+  });
+  renderDriverStatus();
+  renderChat();
+}
+
+let lastChatSig = '';
+
+function renderChat(force = false) {
+  const scroll = document.getElementById('chat-scroll');
+  const msgs = [
+    ...(chatHistory[selectedDriver] || []),
+    ...(pendingChats[selectedDriver] || []),
+    ...(localErrors[selectedDriver] || []),
+  ];
+  const sig = `${selectedDriver}:${msgs.map(m => `${m.role}|${m.text}|${m.meta || ''}`).join('\n')}`;
+  if (!force && sig === lastChatSig) return;
+  lastChatSig = sig;
+  scroll.innerHTML = '';
+  if (msgs.length === 0) {
+    scroll.innerHTML = `<div class="empty-state">No messages yet for ${selectedDriver} — type below and hit Send</div>`;
+    return;
+  }
+  msgs.forEach(m => {
+    const div = document.createElement('div');
+    div.className = `bubble ${m.role}`;
+    div.textContent = m.text;
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = m.meta || (m.role === 'driver' ? `You as ${selectedDriver} · ${m.ts}` : `Agent reply · ${m.ts}`);
+    div.appendChild(meta);
+    scroll.appendChild(div);
+  });
+  scroll.scrollTop = scroll.scrollHeight;
+}
+
+async function sendMessage() {
+  const input = document.getElementById('msg-text');
+  const sendBtn = document.getElementById('btn-send');
+  const text = input.value.trim();
+  if (!text) return;
+  const drv = selectedDriver;
+  input.value = '';
+  sendBtn.disabled = true;
+
+  const ts = new Date().toLocaleTimeString('en-GB', { hour12: false });
+  const extId = `uat-${drv}-${Date.now()}-${Math.random().toString(36).slice(2,7)}`;
+  pendingChats[drv] = [
+    { role: 'driver', text, ts },
+    { role: 'bot', text: 'Agent thinking…', ts, meta: 'Waiting for agent reply…' },
+  ];
+  renderChat();
+
+  const shp = DRIVERS[drv].shipment;
+  const body = {
+    external_id: extId,
+    sender: drv,
+    thread_id: `uat-${drv}`,
+    now: dockNow(),
+    text,
+  };
+  try {
+    const r = await apiFetch('POST', '/messages', body);
+    const replyTs = new Date().toLocaleTimeString('en-GB', { hour12: false });
+    pendingChats[drv] = [];
+    if (r.ok) {
+      const replyText = r.data.reply || r.data.question || r.data.error || r.data.status || 'No reply';
+      chatHistory[drv].push({ role: 'driver', text, ts: dockNow(), meta: `Driver · ${ts}` });
+      chatHistory[drv].push({ role: 'bot', text: replyText, ts: dockNow(), meta: `Assistant (${r.data.status || 'OK'}) · ${replyTs}` });
+      renderChat();
+      await refreshActivity();
+    } else {
+      const errText = r.data?.error || `HTTP ${r.status || 'network error'}`;
+      localErrors[drv] = localErrors[drv] || [];
+      localErrors[drv].push({ role: 'driver', text, ts });
+      localErrors[drv].push({ role: 'bot', text: `Error: ${errText}`, ts: replyTs, meta: `Error · ${replyTs}` });
+      renderChat();
+    }
+  } finally {
+    pendingChats[drv] = [];
+    sendBtn.disabled = false;
+    input.focus();
+  }
+}
+
+document.getElementById('btn-send').addEventListener('click', sendMessage);
+document.getElementById('msg-text').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendMessage();
+  }
+});
+document.getElementById('driver-tabs').addEventListener('click', e => {
+  const tab = e.target.closest('.driver-tab');
+  if (!tab) return;
+  selectedDriver = tab.dataset.drv;
+  renderDriverTabs();
+});
+
+/* ======================================================
+   HOLDS — PANEL 2
+   ====================================================== */
+function holdStatusClass(s) {
+  if (!s) return 'badge-requested';
+  const m = { REQUESTED:'badge-requested', HELD:'badge-requested', CONFIRMED:'badge-confirmed', RELEASED:'badge-released' };
+  return m[s.toUpperCase()] || 'badge-requested';
+}
+function holdCardClass(s) {
+  if (!s) return 'requested';
+  const m = { REQUESTED:'requested', HELD:'requested', CONFIRMED:'confirmed', RELEASED:'released' };
+  return m[s.toUpperCase()] || 'requested';
+}
+
+function renderHolds(holds) {
+  const body = document.getElementById('holds-body');
+  const empty = document.getElementById('holds-empty');
+
+  const draftRefs = {};
+  body.querySelectorAll('.wh-ref-input').forEach(inp => {
+    if (inp.value) draftRefs[inp.id] = inp.value;
+  });
+
+  const enriched = (holds || []).map(h => {
+    const groupKey = h.group_key || h.group;
+    return {
+      ...h,
+      groupKey,
+      ...(holdActions[groupKey] || {}),
+    };
+  });
+
+  const knownGroups = new Set(enriched.map(h => h.groupKey));
+  body.querySelectorAll('.hold-card').forEach(card => {
+    if (!knownGroups.has(card.dataset.group)) card.remove();
+  });
+
+  if (enriched.length === 0) {
+    if (empty) empty.style.display = 'block';
+    return;
+  }
+  if (empty) empty.style.display = 'none';
+
+  enriched.forEach(h => {
+    const groupKey = h.groupKey;
+    const status = (h.status || h.state || 'REQUESTED').toUpperCase();
+    let card = Array.from(body.querySelectorAll('.hold-card')).find(c => c.dataset.group === groupKey);
+    if (!card) {
+      card = document.createElement('div');
+      card.className = `hold-card ${holdCardClass(status)}`;
+      card.dataset.group = groupKey;
+      body.appendChild(card);
+    } else {
+      card.className = `hold-card ${holdCardClass(status)}`;
+    }
+
+    const slotIds = Array.isArray(h.slot_ids) ? h.slot_ids : (h.slot_ids ? [h.slot_ids] : []);
+    const firstSlot = slotIndex[slotIds[0]];
+    const lastSlot = slotIndex[slotIds[slotIds.length - 1]];
+    const dockCode = h.dock || h.bay || firstSlot?.dock || '—';
+    const slotText = firstSlot
+      ? `${fmtMin(firstSlot.start)}–${fmtMin((lastSlot || firstSlot).end)} (${slotIds.join(', ')})`
+      : (slotIds.join(', ') || h.slot || '—');
+    const expires = h.expires_at || h.expiry || '—';
+    const shp = h.shipment_id || h.shipment || '—';
+    const drv = h.driver_id || h.driver || '—';
+    const refId = `ref-${groupKey}`;
+    const sig = `${status}|${dockCode}|${slotText}|${expires}|${h.warehouse_ref || ''}|${h.actor || ''}`;
+    if (card.dataset.sig === sig) return;
+    card.dataset.sig = sig;
+    const savedDraft = draftRefs[refId] || '';
+
+    card.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <span class="hold-status-badge ${holdStatusClass(status)}">${status}</span>
+        <span style="font-size:10px;color:var(--muted);word-break:break-all">${groupKey}</span>
+      </div>
+      <div class="hold-info">
+        <span class="lbl">Driver</span><span class="val">${drv}</span>
+        <span class="lbl">Shipment</span><span class="val">${shp}</span>
+        <span class="lbl">Dock</span><span class="val">${dockCode}</span>
+        <span class="lbl">Slot</span><span class="val">${slotText}</span>
+        <span class="lbl">Expires</span><span class="val">${expires}</span>
+      </div>
+      ${status === 'REQUESTED' ? `
+      <div class="hold-actions">
+        <input class="wh-ref-input" id="${refId}" placeholder="Warehouse ref (e.g. WH-042)" type="text" value="${savedDraft.replace(/"/g, '&quot;')}">
+        <button class="btn approve" data-group="${groupKey}" data-action="confirm">✓ Approve</button>
+        <button class="btn reject"  data-group="${groupKey}" data-action="release">✗ Reject</button>
+      </div>` : status === 'HELD' ? `
+      <div class="hold-actions">
+        <button class="btn primary" data-group="${groupKey}" data-action="request">→ Request Approval</button>
+        <button class="btn reject"  data-group="${groupKey}" data-action="release">✗ Release</button>
+      </div>` : `
+      <div style="font-size:11px;color:var(--muted);margin-top:2px">
+        ${h.warehouse_ref ? `Ref: ${h.warehouse_ref}` : ''}
+        ${h.actor ? ` · by ${h.actor}` : ''}
+        ${h.ts ? ` · ${h.ts}` : ''}
+      </div>`}
+    `;
+  });
+
+  body.querySelectorAll('[data-action]').forEach(btn => {
+    btn.onclick = () => handleHoldAction(btn.dataset.group, btn.dataset.action);
+  });
+}
+
+function renderEscalations(escalations, hasHolds) {
+  const body = document.getElementById('holds-body');
+  const empty = document.getElementById('holds-empty');
+  const list = escalations || [];
+
+  const draftNotes = {};
+  const draftRefs = {};
+  body.querySelectorAll('.esc-note-input').forEach(inp => { if (inp.value) draftNotes[inp.id] = inp.value; });
+  body.querySelectorAll('.esc-ref-input').forEach(inp => { if (inp.value) draftRefs[inp.id] = inp.value; });
+
+  const known = new Set(list.map(e => e.case_id));
+  body.querySelectorAll('.esc-card').forEach(c => {
+    if (!known.has(c.dataset.caseId)) c.remove();
+  });
+
+  if (empty) empty.style.display = (hasHolds || list.length > 0) ? 'none' : 'block';
+
+  list.forEach(esc => {
+    const cid = esc.case_id;
+    let card = Array.from(body.querySelectorAll('.esc-card')).find(c => c.dataset.caseId === cid);
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'hold-card escalated esc-card';
+      card.dataset.caseId = cid;
+      body.appendChild(card);
+    }
+    const opts = esc.override_options || [];
+    const rules = (esc.blocking_rules || []).join('; ') || '—';
+    const sig = `${cid}|${esc.reason}|${rules}|${opts.map(o => o.slot_id).join(',')}`;
+    if (card.dataset.sig === sig) return;
+    card.dataset.sig = sig;
+
+    const noteId = `esc-note-${cid}`;
+    const refId = `esc-ref-${cid}`;
+    const selId = `esc-slot-${cid}`;
+    const savedNote = draftNotes[noteId] || '';
+    const savedRef = draftRefs[refId] || '';
+
+    card.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <span class="hold-status-badge badge-escalated">ESCALATED</span>
+        <span style="font-size:10px;color:var(--muted)">${cid}</span>
+      </div>
+      <div class="hold-info">
+        <span class="lbl">Owner</span><span class="val">${esc.owner || 'Dispatch'}</span>
+        <span class="lbl">Driver / Load</span><span class="val">${esc.driver_id || '—'} · ${esc.shipment_id || 'No load'}</span>
+        <span class="lbl">Reason</span><span class="val">${esc.reason || '—'}</span>
+        <span class="lbl">Blocked by</span><span class="val">${rules}</span>
+        <span class="lbl">Deadline</span><span class="val">${esc.deadline || '—'}</span>
+      </div>
+      ${opts.length ? `
+      <div class="hold-actions">
+        <select class="wh-ref-input" id="${selId}">
+          ${opts.map(o => `<option value="${o.slot_id}">Bay ${o.dock} · ${o.start}–${o.unload_ends}</option>`).join('')}
+        </select>
+        <input class="wh-ref-input esc-ref-input" id="${refId}" placeholder="Ref (e.g. EXC-001)" type="text" value="${savedRef.replace(/"/g, '&quot;')}">
+        <button class="btn approve" data-esc="${cid}" data-esc-action="approve_exception">✓ Approve Exception</button>
+      </div>` : ''}
+      <div class="hold-actions">
+        <input class="wh-ref-input esc-note-input" id="${noteId}" placeholder="Coordinator instruction to driver…" type="text" value="${savedNote.replace(/"/g, '&quot;')}">
+        <button class="btn primary" data-esc="${cid}" data-esc-action="advise">Send &amp; Resolve</button>
+      </div>
+    `;
+  });
+
+  body.querySelectorAll('[data-esc-action]').forEach(btn => {
+    btn.onclick = () => handleEscalationAction(btn.dataset.esc, btn.dataset.escAction);
+  });
+}
+
+async function handleEscalationAction(caseId, action) {
+  const actor = document.getElementById('tester-name').value.trim() || 'Anita Joshi';
+  const payload = { now: dockNow(), action, actor };
+  if (action === 'approve_exception') {
+    const sel = document.getElementById(`esc-slot-${caseId}`);
+    const ref = document.getElementById(`esc-ref-${caseId}`);
+    if (sel?.value) payload.slot_id = sel.value;
+    if (ref?.value.trim()) payload.warehouse_ref = ref.value.trim();
+  } else {
+    const note = document.getElementById(`esc-note-${caseId}`)?.value.trim();
+    payload.note = note || 'Hold in staging area; dispatch will assign next open bay.';
+  }
+  const r = await apiFetch('POST', `/escalations/${encodeURIComponent(caseId)}/resolve`, payload);
+  if (!r.ok) appendLog('err', `escalation resolve failed: ${JSON.stringify(r.data)}`);
+  await refreshActivity();
+}
+
+async function handleHoldAction(group, action) {
+  const tester = document.getElementById('tester-name').value.trim() || 'UAT-Tester';
+  const encodedGroup = encodeURIComponent(group);
+  if (action === 'confirm') {
+    const refEl = document.getElementById(`ref-${group}`);
+    const wh_ref = (refEl ? refEl.value.trim() : '') || `WH-UAT-${Date.now()}`;
+    const r = await apiFetch('POST', `/holds/${encodedGroup}/confirm`, { now: dockNow(), warehouse_ref: wh_ref, actor: tester });
+    if (r.ok) {
+      holdActions[group] = { status: 'CONFIRMED', warehouse_ref: wh_ref, actor: tester, ts: new Date().toLocaleTimeString('en-GB', { hour12: false }) };
+    } else {
+      appendLog('err', `confirm failed: ${JSON.stringify(r.data)}`);
+    }
+  } else if (action === 'request') {
+    const r = await apiFetch('POST', `/holds/${encodedGroup}/request`, { now: dockNow(), actor: tester });
+    if (!r.ok) appendLog('err', `request failed: ${JSON.stringify(r.data)}`);
+  } else {
+    const r = await apiFetch('POST', `/holds/${encodedGroup}/release`, { now: dockNow(), actor: tester });
+    if (r.ok) {
+      holdActions[group] = { status: 'RELEASED', ts: new Date().toLocaleTimeString('en-GB', { hour12: false }) };
+    } else {
+      appendLog('err', `release failed: ${JSON.stringify(r.data)}`);
+    }
+  }
+  await refreshActivity();
+}
+
+/* ======================================================
+   DOCK REQUIREMENTS — PANEL 3
+   ====================================================== */
+function getChecklistKey(dock, idx) { return `uat_cl_${dock}_${idx}`; }
+function getSignoffKey(dock) { return `uat_so_${dock}`; }
+
+function dockStatusClass(state) {
+  if (!state) return 'status-free';
+  const s = state.toUpperCase();
+  if (s === 'FREE') return 'status-free';
+  if (s === 'BOOKED' || s === 'WIP') return 'status-booked';
+  if (s === 'HELD' || s === 'REQUESTED' || s === 'PENDING') return 'status-held';
+  return 'status-blocked';
+}
+
+function summarizeDock(dockObj) {
+  const slots = dockObj?.slots || [];
+  const [hh, mm] = dockNow().split(':').map(Number);
+  const nowMin = (hh || 0) * 60 + (mm || 0);
+  const current = slots.find(s => s.start <= nowMin && nowMin < s.end && s.state !== 'FREE')
+    || slots.find(s => s.state === 'REQUESTED' || s.state === 'HELD')
+    || slots.find(s => s.state === 'BLOCKED')
+    || slots.find(s => s.state !== 'FREE');
+  if (!current) return { state: 'FREE', shipment: '' };
+  return { state: current.state || 'FREE', shipment: current.shipment_id || '' };
+}
+
+function renderDocks(docksInput) {
+  const body = document.getElementById('docks-body');
+  const dockByCode = {};
+  if (Array.isArray(docksInput)) {
+    docksInput.forEach(d => { if (d && d.dock) dockByCode[d.dock] = d; });
+  } else if (docksInput && typeof docksInput === 'object') {
+    Object.assign(dockByCode, docksInput);
+  }
+
+  if (!docksInitialized) {
+    body.innerHTML = '';
+    DOCKS.forEach(dockCode => {
+      const card = document.createElement('div');
+      card.className = 'dock-card';
+      card.innerHTML = `
+        <div class="dock-card-header">
+          <span class="dock-name">Bay ${dockCode}</span>
+          <span class="dock-status status-free" id="dock-st-${dockCode}">FREE</span>
+        </div>
+        <ul class="checklist" id="cl-${dockCode}">
+          ${CHECKLIST_ITEMS.map((item, i) => {
+            const checked = localStorage.getItem(getChecklistKey(dockCode, i)) === '1';
+            return `<li>
+              <input type="checkbox" id="chk-${dockCode}-${i}" data-dock="${dockCode}" data-idx="${i}" ${checked ? 'checked' : ''}>
+              <label for="chk-${dockCode}-${i}">${item}</label>
+            </li>`;
+          }).join('')}
+        </ul>
+        <div class="signoff-row">
+          <span class="signoff-label">Sign-off name:</span>
+          <input id="so-name-${dockCode}" type="text" placeholder="Tester name"
+            value="${(localStorage.getItem(getSignoffKey(dockCode) + '_name') || '').replace(/"/g, '&quot;')}">
+          <button class="btn" onclick="signoffDock('${dockCode}')">Sign off</button>
+        </div>
+        <div class="signoff-ts" id="so-ts-${dockCode}">
+          ${localStorage.getItem(getSignoffKey(dockCode) + '_ts') ? '✓ Signed off at ' + localStorage.getItem(getSignoffKey(dockCode) + '_ts') : ''}
+        </div>
+      `;
+      body.appendChild(card);
+    });
+    body.querySelectorAll('.checklist input[type=checkbox]').forEach(cb => {
+      cb.addEventListener('change', () => {
+        localStorage.setItem(getChecklistKey(cb.dataset.dock, cb.dataset.idx), cb.checked ? '1' : '0');
+      });
+    });
+    docksInitialized = true;
+  }
+
+  DOCKS.forEach(dockCode => {
+    const badge = document.getElementById(`dock-st-${dockCode}`);
+    if (!badge) return;
+    const summary = summarizeDock(dockByCode[dockCode]);
+    badge.className = `dock-status ${dockStatusClass(summary.state)}`;
+    badge.textContent = `${summary.state}${summary.shipment ? ' · ' + summary.shipment : ''}`;
+  });
+}
+
+function signoffDock(dockCode) {
+  const nameEl = document.getElementById(`so-name-${dockCode}`);
+  const name = nameEl.value.trim() || document.getElementById('tester-name').value.trim() || 'UAT-Tester';
+  const ts = new Date().toLocaleString('en-GB');
+  localStorage.setItem(getSignoffKey(dockCode) + '_name', name);
+  localStorage.setItem(getSignoffKey(dockCode) + '_ts', ts);
+  const tsEl = document.getElementById(`so-ts-${dockCode}`);
+  if (tsEl) tsEl.textContent = `✓ Signed off by ${name} at ${ts}`;
+  appendLog('out', `dock ${dockCode} signed off by ${name}`);
+}
+
+/* ======================================================
+   ACTIVITY POLL
+   ====================================================== */
+async function refreshActivity() {
+  const r = await apiFetch('GET', `/activity?now=${encodeURIComponent(dockNow())}`);
+  if (!r.ok) return;
+  const data = r.data;
+  lastActivityData = data;
+
+  // build slot -> dock lookup
+  slotIndex = {};
+  (data.docks || []).forEach(d => {
+    (d.slots || []).forEach(s => {
+      slotIndex[s.slot_id] = { ...s, dock: d.dock };
+    });
+  });
+
+  renderDriverStatus();
+  renderHolds(data.holds || []);
+  renderEscalations(data.escalations || [], (data.holds || []).length > 0);
+  renderDocks(data.docks || []);
+
+  // --- chat history from activity ---
+  const serverChats = data.driver_chats || {};
+  Object.entries(serverChats).forEach(([drv, msgs]) => {
+    chatHistory[drv] = (msgs || []).map(m => {
+      const role = (m.role || m.who) === 'bot' ? 'bot' : 'driver';
+      const ts = m.ts || m.time || '';
+      const meta = m.meta ? `${m.meta}${ts ? ' · ' + ts : ''}` : undefined;
+      return {
+        role,
+        text: m.text || m.message || '',
+        ts,
+        meta,
+      };
+    });
+  });
+  renderChat();
+}
+
+/* ======================================================
+   EXPORT REPORT
+   ====================================================== */
+document.getElementById('btn-export').addEventListener('click', exportReport);
+
+function exportReport() {
+  const tester = document.getElementById('tester-name').value.trim() || 'Unknown';
+  const lines = [];
+  lines.push(`# SetuHaul E2E Test Report`);
+  lines.push(`**Tester:** ${tester}  `);
+  lines.push(`**Exported:** ${new Date().toLocaleString('en-GB')}  `);
+  lines.push('');
+
+  lines.push(`## Driver Chat Log`);
+  Object.entries(chatHistory).forEach(([drv, msgs]) => {
+    if (!msgs.length) return;
+    lines.push(`### ${drv}`);
+    msgs.forEach(m => lines.push(`- **[${m.role}]** ${m.ts} — ${m.text}`));
+    lines.push('');
+  });
+
+  lines.push(`## Hold Actions`);
+  if (!Object.keys(holdActions).length) {
+    lines.push('No hold actions recorded.');
+  } else {
+    Object.entries(holdActions).forEach(([group, a]) => {
+      lines.push(`- Group **${group}**: ${a.status} ${a.warehouse_ref ? '· Ref ' + a.warehouse_ref : ''} ${a.actor ? '· by ' + a.actor : ''} ${a.ts ? '· ' + a.ts : ''}`);
+    });
+  }
+  lines.push('');
+
+  lines.push(`## Dock Checklists`);
+  DOCKS.forEach(dock => {
+    lines.push(`### Bay ${dock}`);
+    CHECKLIST_ITEMS.forEach((item, i) => {
+      const checked = localStorage.getItem(getChecklistKey(dock, i)) === '1';
+      lines.push(`- [${checked ? 'x' : ' '}] ${item}`);
+    });
+    const soName = localStorage.getItem(getSignoffKey(dock) + '_name') || '';
+    const soTs   = localStorage.getItem(getSignoffKey(dock) + '_ts')   || '';
+    if (soName || soTs) lines.push(`  *Signed off by ${soName} at ${soTs}*`);
+    lines.push('');
+  });
+
+  lines.push(`## Watch Log (last 50 calls)`);
+  const logEl = document.getElementById('log-entries');
+  const rows = Array.from(logEl.children).slice(-50).map(r => `- ${r.textContent}`);
+  lines.push(...rows);
+
+  const md = lines.join('\n');
+  const blob = new Blob([md], { type: 'text/markdown' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `uat-report-${Date.now()}.md`;
+  a.click();
+}
+
+/* ======================================================
+   BOOT
+   ====================================================== */
+(async function boot() {
+  updateClock();
+  setInterval(updateClock, 10000);
+  await checkHealth();
+  setInterval(checkHealth, 30000);
+  await refreshActivity();
+  setInterval(refreshActivity, 5000);   // poll every 5 s
+  renderDriverTabs();
+})();
+</script>
+</body>
+</html>

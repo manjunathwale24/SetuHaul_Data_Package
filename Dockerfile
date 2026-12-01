@@ -9,7 +9,7 @@ COPY requirements.txt .
 RUN python -m pip install --no-cache-dir -r requirements.txt
 
 COPY *.py *.sql ./
-COPY dashboard.html deployment_dashboard.html ./
+COPY dashboard.html deployment_dashboard.html simulation.html ./
 COPY tests ./tests
 
 RUN groupadd --gid 10001 app \

@@ -113,23 +113,156 @@
     .time-ruler, .dock-row { min-width: 840px; display: grid; grid-template-columns: 48px repeat(28, minmax(18px, 1fr)); gap: 3px; }
     .time-ruler { margin-bottom: 7px; color: #748196; font-size: 8px; }
     .time-ruler span { text-align: center; }
-    .dock-row { align-items: center; margin: 5px 0; }
-    .dock-label { color: #dce4ef; font-size: 10px; font-weight: 750; }
-    .dock-label small { display: block; margin-top: 3px; color: #778498; font-size: 8px; font-weight: 500; }
+    .dock-row { align-items: center; margin: 7px 0; }
+    .dock-label { color: #e2e8f0; font-size: 11px; font-weight: 750; }
+    .dock-label small { display: block; margin-top: 2px; color: #8490a3; font-size: 9px; font-weight: 500; text-transform: capitalize; }
     .slot {
-      position: relative; min-width: 0; height: 31px; padding: 0; border: 1px solid #344155;
-      border-radius: 6px; background: #222c3a; color: #dce7f1; cursor: default;
+      position: relative; min-width: 0; height: 38px; padding: 0 5px; border: 1px solid #344155;
+      border-radius: 8px; background: #1e2736; color: #dce7f1; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center; gap: 4px; overflow: hidden;
+      font-size: 11px; font-weight: 700; transition: transform 160ms ease, opacity 160ms ease, outline-color 160ms ease;
     }
-    .slot-gap { height: 31px; }
-    .slot.free { background: #202a37; border-color: #303c4e; }
-    .slot.booked, .slot.wip { color: #10232b; background: var(--cyan); border-color: #64d9e7; }
-    .slot.pending, .slot.requested, .slot.held { color: #302312; background: var(--amber); border-color: #ffbf69; }
-    .slot.blocked, .slot.overrun { background: repeating-linear-gradient(135deg,#472d3a,#472d3a 5px,#3a2935 5px,#3a2935 10px); border-color: #754656; }
-    .slot.blocked::after { content: "×"; color: #ff9aab; }
-    .slot.booked::after, .slot.wip::after { content: "●"; font-size: 8px; }
-    .slot.pending::after, .slot.requested::after, .slot.held::after { content: "◷"; font-size: 13px; }
+    .slot-gap { height: 38px; }
+    .slot.free { background: #18212f; border-color: #283548; color: #64748b; cursor: default; }
+    .slot.booked, .slot.wip { color: #092028; background: linear-gradient(135deg, #64d9e7, #38bdf8); border-color: #7dd3fc; }
+    .slot.pending, .slot.requested, .slot.held { color: #2b1d07; background: linear-gradient(135deg, #fcd34d, #fbbf24); border-color: #fde68a; }
+    .slot.blocked, .slot.overrun { color: #ffe4e6; background: repeating-linear-gradient(135deg,#4c2432,#4c2432 6px,#3a1c28 6px,#3a1c28 12px); border-color: #fb7185; cursor: default; }
+    .slot.blocked::after { content: "⛔"; font-size: 11px; }
     .slot.free::after { content: ""; }
-    .slot:hover { outline: 1px solid white; outline-offset: 1px; }
+    .slot:hover, .slot:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; z-index: 2; }
+    .slot-progress {
+      position: absolute; left: 0; top: 0; bottom: 0; background: rgba(255, 255, 255, 0.22);
+      pointer-events: none; transition: width 400ms ease;
+    }
+    .slot-veh { position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; font-size: 12px; line-height: 1; }
+    .slot-veh.inbound { animation: vehInbound 2s ease-in-out infinite; }
+    .slot-veh.delayed { animation: vehDelayed 1s ease-in-out infinite; color: #ff8fa3; }
+    .slot-veh.arrived { animation: vehArrive 1.8s ease-in-out infinite; }
+    .slot-veh.loading { animation: vehLoad 1.2s ease-in-out infinite; }
+    .slot-veh.outbound, .slot-veh.departing { animation: vehDepart 1.8s ease-in-out infinite; }
+    @keyframes vehInbound {
+      0%, 100% { transform: translateX(-5px); opacity: 0.7; }
+      50% { transform: translateX(0); opacity: 1; }
+    }
+    @keyframes vehDelayed {
+      0%, 100% { transform: translateX(0); opacity: 1; }
+      25% { transform: translateX(-2px); opacity: 0.65; }
+      75% { transform: translateX(2px); opacity: 0.65; }
+    }
+    @keyframes vehArrive {
+      0% { transform: translateX(-8px); opacity: 0.55; }
+      55%, 100% { transform: translateX(0); opacity: 1; }
+    }
+    @keyframes vehLoad {
+      0%, 100% { transform: translateY(0) scale(1); }
+      50% { transform: translateY(-2px) scale(1.08); }
+    }
+    @keyframes vehDepart {
+      0%, 40% { transform: translateX(0); opacity: 1; }
+      100% { transform: translateX(9px); opacity: 0.45; }
+    }
+    .linkable { cursor: pointer; border-left: 3px solid var(--link-color, transparent); padding-left: 6px; border-radius: 4px; transition: background 140ms ease, opacity 140ms ease, outline 140ms ease; }
+    .linkable:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
+    .link-pill {
+      display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px;
+      font-size: 8.5px; font-weight: 700; letter-spacing: 0.02em;
+      color: #0b1220; background: var(--link-color, #38bdf8); vertical-align: middle; margin-left: 5px;
+    }
+    .is-linked {
+      outline: 2px solid var(--link-color, #ffffff) !important;
+      outline-offset: 2px;
+      box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.14);
+      background-color: rgba(255, 255, 255, 0.08);
+      z-index: 3;
+    }
+    .slot.is-linked { box-shadow: 0 0 12px var(--link-color, #38bdf8); transform: scale(1.04); }
+    body.has-pinned-link .linkable:not(.is-linked) { opacity: 0.45; }
+    @media (prefers-reduced-motion: reduce) {
+      .slot-veh.inbound, .slot-veh.delayed, .slot-veh.arrived, .slot-veh.loading, .slot-veh.outbound, .slot-veh.departing, .pulse-dot, .atc-sweep { animation: none !important; }
+      .slot, .linkable { transition: none !important; }
+    }
+    /* Air Traffic Control (ATC) Tower Strip & Radar Sweep */
+    .atc-board {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px;
+      margin: 0 15px 12px; padding: 10px; border-radius: 10px;
+      background: radial-gradient(circle at 20% 20%, rgba(56,189,248,0.08), rgba(11,18,32,0.92));
+      border: 1px solid #2a394f;
+    }
+    @media (max-width: 900px) { .atc-board { grid-template-columns: 1fr; } }
+    .atc-col { background: rgba(15, 23, 38, 0.85); border: 1px solid #243247; border-radius: 8px; padding: 8px; min-height: 82px; }
+    .atc-col-head {
+      display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9px; font-weight: 750;
+      letter-spacing: 0.08em; text-transform: uppercase; color: #93c5fd;
+    }
+    .atc-col-head.gate { color: #5eead4; }
+    .atc-col-head.out { color: #a7f3d0; }
+    .atc-count { background: #1e293b; color: #e2e8f0; padding: 1px 6px; border-radius: 999px; font-size: 9px; }
+    .atc-strips { display: flex; flex-direction: column; gap: 5px; max-height: 150px; overflow-y: auto; }
+    .atc-strip {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 5px 7px; border-radius: 6px; background: #162234; border: 1px solid #29384e;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.5px; color: #e2e8f0;
+    }
+    .atc-strip.delayed { border-color: #fb7185; background: rgba(127, 29, 29, 0.35); }
+    .atc-strip .atc-meta { color: #94a3b8; font-size: 8.5px; white-space: nowrap; }
+    .atc-empty { color: #64748b; font-size: 9px; font-style: italic; padding: 4px 2px; }
+    .timeline { position: relative; }
+    .atc-now-line {
+      position: absolute; top: 18px; bottom: 4px; width: 2px; pointer-events: none; z-index: 4;
+      background: linear-gradient(180deg, #38bdf8, rgba(56,189,248,0.2));
+      box-shadow: 0 0 8px rgba(56,189,248,0.8);
+    }
+    .atc-now-tag {
+      position: absolute; top: -15px; left: -18px; padding: 1px 4px; border-radius: 4px;
+      background: #0ea5e9; color: #082f49; font-family: ui-monospace, monospace; font-size: 8px; font-weight: 800;
+    }
+    /* 3 Floating Driver Message Popup Windows */
+    .driver-popups {
+      position: fixed; right: 16px; bottom: 14px; z-index: 50;
+      display: flex; align-items: flex-end; gap: 10px; max-width: calc(100vw - 32px);
+      overflow-x: auto; padding: 4px; pointer-events: none;
+    }
+    .drv-popup {
+      pointer-events: auto; width: 270px; min-width: 245px;
+      background: #121926; border: 1px solid #334155; border-radius: 12px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55); overflow: hidden;
+      display: flex; flex-direction: column; transition: transform 160ms ease;
+    }
+    .drv-popup.minimized .drv-body, .drv-popup.minimized .drv-input-row { display: none; }
+    .drv-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 8px 10px; background: #1a2436; border-bottom: 1px solid #293548; cursor: pointer;
+    }
+    .drv-title { display: flex; align-items: center; gap: 7px; font-size: 11px; font-weight: 700; color: #f1f5f9; }
+    .drv-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--link-color, #38bdf8); box-shadow: 0 0 8px var(--link-color, #38bdf8); }
+    .drv-sub { font-size: 9px; color: #94a3b8; font-weight: 500; }
+    .drv-min-btn {
+      background: transparent; border: 1px solid #334155; border-radius: 6px;
+      color: #cbd5e1; font-size: 10px; padding: 2px 6px; cursor: pointer;
+    }
+    .drv-body {
+      height: 155px; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px;
+      background: #0e141f;
+    }
+    .drv-msg {
+      max-width: 90%; padding: 6px 8px; border-radius: 9px; font-size: 10.5px; line-height: 1.38;
+      word-wrap: break-word; animation: popIn 180ms ease;
+    }
+    .drv-msg.driver { align-self: flex-end; background: #1d4ed8; color: #eff6ff; border-bottom-right-radius: 2px; }
+    .drv-msg.bot { align-self: flex-start; background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-bottom-left-radius: 2px; }
+    .drv-msg-meta { font-size: 8.5px; opacity: 0.72; margin-top: 2px; }
+    .drv-input-row { display: flex; gap: 5px; padding: 7px; background: #151e2e; border-top: 1px solid #263244; }
+    .drv-input {
+      flex: 1; min-width: 0; padding: 5px 8px; border-radius: 7px; border: 1px solid #334155;
+      background: #0b1019; color: #f1f5f9; font-size: 10.5px; outline: none;
+    }
+    .drv-input:focus { border-color: #38bdf8; }
+    .drv-send {
+      padding: 5px 9px; border-radius: 7px; border: 0; background: #0ea5e9; color: #082f49;
+      font-size: 10px; font-weight: 750; cursor: pointer;
+    }
+    @keyframes popIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
     .board-note { margin: 4px 15px 13px; color: #788599; font-size: 9px; }
 
     .feed-panel { display: flex; flex-direction: column; }
@@ -285,14 +418,15 @@
           <a href="/dashboard" class="nav-btn">◈ Operations Tower</a>
           <a href="/deployment" class="nav-btn">▤ Deployment</a>
           <a href="/observability" class="nav-btn">🛡️ SOC Observability</a>
-          <a href="/simulation" class="nav-btn active">▶ Simulation</a>
+          <a href="/dashboard" class="nav-btn active">📊 Operations Tower</a>
+          <a href="/uat" class="nav-btn">✅ UAT Tool</a>
           <a href="/devops-dashboard" class="nav-btn">🤖 DevOps Agent</a>
         </div>
       </header>
       <header class="topbar" style="margin-top:-8px;">
         <div class="breadcrumb">Network <span aria-hidden="true">/</span> India <span aria-hidden="true">/</span> <strong>Jaipur tower</strong></div>
         <div class="top-actions">
-          <span class="sim-chip"><i class="pulse-dot"></i> TRAINING SIMULATION</span>
+          <span class="sim-chip"><i class="pulse-dot"></i> LIVE OPERATIONS</span>
            <a class="deployment-link" href="/deployment">Deployment control ↗</a>
           <span class="clock-chip"><span>◷</span><span id="clock">12:45 IST</span></span>
           <button class="icon-button" id="refresh" type="button" aria-label="Refresh dashboard" title="Refresh">↻</button>
@@ -301,8 +435,10 @@
 
       <section class="title-row">
         <div><h1>Operations tower</h1><div class="page-subtitle">A live view of inbound flow, dock capacity, exceptions and training agents.</div></div>
-        <label class="date-control">Simulation time
-          <select id="time-select" aria-label="Select simulation time">
+        <label class="date-control">Dock time
+          <span id="dock-time-live" style="margin-left:6px;padding:4px 8px;border-radius:6px;background:#1a2436;border:1px solid #334155;color:#38bdf8;font-family:ui-monospace,monospace;font-weight:700;">12:45</span>
+          <button id="dock-time-toggle" type="button" style="margin-left:6px;padding:5px 9px;border-radius:6px;border:1px solid #334155;background:#151b26;color:#c6f36a;font-size:10px;font-weight:700;cursor:pointer;" aria-pressed="true">⏸ Pause</button>
+          <select id="time-select" aria-label="Jump to dock time">
             <option>09:30</option><option>10:30</option><option selected>12:45</option><option>14:00</option>
             <option>16:30</option><option>18:30</option><option>20:00</option>
           </select>
@@ -311,48 +447,67 @@
 
       <div id="error-banner" class="error-banner" role="status"></div>
       <section class="stats" aria-label="Operational summary">
-        <article class="stat live"><div class="stat-label">Inbound today</div><div class="stat-value"><span id="stat-inbound">—</span><span class="stat-note">loads</span></div></article>
-        <article class="stat"><div class="stat-label">On the road</div><div class="stat-value"><span id="stat-road">—</span><span class="stat-note">in transit</span></div></article>
-        <article class="stat"><div class="stat-label">At facility</div><div class="stat-value"><span id="stat-gate">—</span><span class="stat-note">gate / dock</span></div></article>
-        <article class="stat"><div class="stat-label">Booked</div><div class="stat-value"><span id="stat-booked">—</span><span class="stat-note">confirmed</span></div></article>
-        <article class="stat alert"><div class="stat-label">Needs attention</div><div class="stat-value"><span id="stat-alerts">—</span><span class="stat-note">priority / blocked</span></div></article>
+        <article class="stat live"><div class="stat-label">Arriving today</div><div class="stat-value"><span id="stat-inbound">—</span><span class="stat-note">trucks</span></div></article>
+        <article class="stat"><div class="stat-label">On the road</div><div class="stat-value"><span id="stat-road">—</span><span class="stat-note">driving in</span></div></article>
+        <article class="stat"><div class="stat-label">At the dock</div><div class="stat-value"><span id="stat-gate">—</span><span class="stat-note">parked / unloading</span></div></article>
+        <article class="stat"><div class="stat-label">Confirmed bays</div><div class="stat-value"><span id="stat-booked">—</span><span class="stat-note">ready</span></div></article>
+        <article class="stat alert"><div class="stat-label">Needs help</div><div class="stat-value"><span id="stat-alerts">—</span><span class="stat-note">late / blocked</span></div></article>
       </section>
 
       <section class="tower-grid">
         <article class="panel" id="dock-board">
           <div class="panel-head">
-            <div><div class="panel-title">Dock flow</div><div class="panel-kicker">Jaipur DC · local time · slot occupancy</div></div>
-            <span class="live-badge"><i class="pulse-dot"></i> BOARD SYNCED</span>
+            <div><div class="panel-title">Live Dock Control Tower</div><div class="panel-kicker">Jaipur Warehouse · Watch trucks arrive, unload, and leave</div></div>
+            <span class="live-badge"><i class="pulse-dot"></i> LIVE UPDATES ON</span>
           </div>
-          <div class="board-legend">
-            <span class="legend-item"><i class="legend-swatch free"></i>Available</span>
-            <span class="legend-item"><i class="legend-swatch booked"></i>Booked / active</span>
-            <span class="legend-item"><i class="legend-swatch pending"></i>Awaiting</span>
-            <span class="legend-item"><i class="legend-swatch blocked"></i>Blocked / overrun</span>
+          <div class="board-legend" style="font-size:10.5px;gap:14px;">
+            <span class="legend-item"><i class="legend-swatch free"></i>Open bay</span>
+            <span class="legend-item"><i class="legend-swatch booked"></i>Confirmed bay</span>
+            <span class="legend-item"><i class="legend-swatch pending"></i>Waiting approval</span>
+            <span class="legend-item"><i class="legend-swatch blocked"></i>Closed / late</span>
+            <span class="legend-item">🚛 On the way</span>
+            <span class="legend-item">🅿️ Arrived</span>
+            <span class="legend-item">📦 Unloading</span>
+            <span class="legend-item">⏰ Running late</span>
+            <span class="legend-item">👋 Moving out</span>
           </div>
-          <div class="timeline" id="dock-timeline">
-            <div class="empty-feed">Loading dock board…</div>
+          <div class="atc-board" id="atc-board" role="region" aria-label="Live truck flow">
+            <div class="atc-col">
+              <div class="atc-col-head"><span>1. On the Way</span><span class="atc-count" id="atc-in-count">0</span></div>
+              <div class="atc-strips" id="atc-inbound"><div class="atc-empty">No trucks on the way</div></div>
+            </div>
+            <div class="atc-col">
+              <div class="atc-col-head gate"><span>2. At the Dock</span><span class="atc-count" id="atc-gate-count">0</span></div>
+              <div class="atc-strips" id="atc-gate"><div class="atc-empty">No trucks at dock</div></div>
+            </div>
+            <div class="atc-col">
+              <div class="atc-col-head out"><span>3. Finished &amp; Leaving</span><span class="atc-count" id="atc-out-count">0</span></div>
+              <div class="atc-strips" id="atc-outbound"><div class="atc-empty">No departures yet</div></div>
+            </div>
           </div>
-          <div class="board-note">Hover a slot for its shipment and interval. A striped cell is unavailable or claimed by an overrun.</div>
+          <div class="timeline" id="dock-timeline" role="region" aria-label="Dock bay timeline">
+            <div class="empty-feed">Loading dock bays…</div>
+          </div>
+          <div class="board-note" style="font-size:10.5px;">Tip: Click or hover any truck or bay to highlight its full story across the page. Press Esc to clear.</div>
         </article>
 
         <article class="panel feed-panel" id="activity">
           <div class="panel-head">
-            <div><div class="panel-title">Live activity</div><div class="panel-kicker">Service events · newest first</div></div>
+            <div><div class="panel-title">What's Happening</div><div class="panel-kicker">Plain-English updates · newest first</div></div>
             <button class="panel-action" id="feed-refresh" type="button">Refresh ↻</button>
           </div>
-          <div class="feed-list" id="activity-feed"><div class="empty-feed">Loading operational events…</div></div>
+          <div class="feed-list" id="activity-feed" aria-live="polite" aria-label="Live updates"><div class="empty-feed">Loading updates…</div></div>
         </article>
       </section>
 
       <section class="panel agent-channel" id="live-agent">
         <div class="panel-head">
-          <div><div class="panel-title">Live agent channel</div><div class="panel-kicker">Triage → Dispatch → Assessment · marathon stream · real-time agent decisions</div></div>
+          <div><div class="panel-title">Driver &amp; Assistant Chat</div><div class="panel-kicker">Talk like a driver below to request or change a dock bay</div></div>
           <span class="live-badge"><i class="pulse-dot"></i> LIVE</span>
-          <div class="sse-status" id="sse-status"><span class="sse-dot"></span>SSE connecting…</div>
-          <span class="marathon-banner active" id="marathon-badge">MARATHON ACTIVE</span>
+          <div class="sse-status" id="sse-status"><span class="sse-dot"></span>Connecting…</div>
+          <span class="marathon-banner active" id="marathon-badge" style="display:none">LIVE</span>
         </div>
-        <div class="agent-transcript" id="agent-transcript">
+        <div class="agent-transcript" id="agent-transcript" aria-live="polite" aria-label="Live agent transcript">
           <div class="empty-feed">No agent interactions yet. Send a driver message below to see the triage agent decide.</div>
         </div>
         <div class="agent-input-row">
@@ -396,41 +551,217 @@
   </div>
   <div class="toast" id="toast" role="status"></div>
 
+  <aside class="driver-popups" id="driver-popups" aria-label="3 Driver live message windows">
+    <section class="drv-popup" data-driver="DRV001" style="--link-color:#38bdf8" aria-label="Driver DRV001 chat">
+      <div class="drv-head" onclick="this.parentElement.classList.toggle('minimized')">
+        <div class="drv-title"><span class="drv-dot"></span><span>DRV001 · Rajesh <span class="drv-sub">(SHP1017)</span></span></div>
+        <button class="drv-min-btn" type="button" aria-label="Minimize DRV001 chat">—</button>
+      </div>
+      <div class="drv-body" id="pop-log-DRV001" aria-live="polite">
+        <div class="atc-empty">Loading messages…</div>
+      </div>
+      <div class="drv-input-row">
+        <input class="drv-input" id="pop-in-DRV001" placeholder="Reply as DRV001…" aria-label="Message as DRV001">
+        <button class="drv-send" type="button" onclick="sendFromPopup('DRV001')">Send</button>
+      </div>
+    </section>
+
+    <section class="drv-popup" data-driver="DRV002" style="--link-color:#a78bfa" aria-label="Driver DRV002 chat">
+      <div class="drv-head" onclick="this.parentElement.classList.toggle('minimized')">
+        <div class="drv-title"><span class="drv-dot"></span><span>DRV002 · Imran <span class="drv-sub">(SHP1002)</span></span></div>
+        <button class="drv-min-btn" type="button" aria-label="Minimize DRV002 chat">—</button>
+      </div>
+      <div class="drv-body" id="pop-log-DRV002" aria-live="polite">
+        <div class="atc-empty">Loading messages…</div>
+      </div>
+      <div class="drv-input-row">
+        <input class="drv-input" id="pop-in-DRV002" placeholder="Reply as DRV002…" aria-label="Message as DRV002">
+        <button class="drv-send" type="button" onclick="sendFromPopup('DRV002')">Send</button>
+      </div>
+    </section>
+
+    <section class="drv-popup" data-driver="DRV006" style="--link-color:#34d399" aria-label="Driver DRV006 chat">
+      <div class="drv-head" onclick="this.parentElement.classList.toggle('minimized')">
+        <div class="drv-title"><span class="drv-dot"></span><span>DRV006 · Manoj <span class="drv-sub">(SHP1021)</span></span></div>
+        <button class="drv-min-btn" type="button" aria-label="Minimize DRV006 chat">—</button>
+      </div>
+      <div class="drv-body" id="pop-log-DRV006" aria-live="polite">
+        <div class="atc-empty">Loading messages…</div>
+      </div>
+      <div class="drv-input-row">
+        <input class="drv-input" id="pop-in-DRV006" placeholder="Reply as DRV006…" aria-label="Message as DRV006">
+        <button class="drv-send" type="button" onclick="sendFromPopup('DRV006')">Send</button>
+      </div>
+    </section>
+  </aside>
+
   <script>
     const $ = (selector) => document.querySelector(selector);
     const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
-      "&": "&", "<": "<", ">": ">", '"': "", "'": "'"
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
     })[char]);
     const toTime = (minutes) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
     const stateLabel = (state) => ({
       IN_TRANSIT: "On road", AT_GATE: "At gate", WAITING: "Waiting", IN_DOCK: "In dock",
       ASSIGNED: "Assigned", PLANNED: "Planned", CONFIRMED: "Confirmed",
       PENDING_CONFIRMATION: "Pending", IN_PROGRESS: "In progress"
-    }[state] || String(state || "—").replaceAll("_", " ").toLowerCase();
+    }[state] || String(state || "—").replaceAll("_", " ").toLowerCase());
     const showToast = (message) => {
       const toast = $("#toast"); toast.textContent = message; toast.classList.add("show");
       window.setTimeout(() => toast.classList.remove("show"), 2300);
     };
 
+    const SHIPMENT_PALETTE = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f472b6", "#fb923c"];
+    let pinnedShipment = null;
+
+    function shipmentColor(sid) {
+      if (!sid) return "";
+      let h = 0;
+      const s = String(sid);
+      for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+      return SHIPMENT_PALETTE[h % SHIPMENT_PALETTE.length];
+    }
+
+    function parseHHMM(hhmm) {
+      const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || "").trim());
+      return m ? Number(m[1]) * 60 + Number(m[2]) : 765;
+    }
+
+    function friendlyAction(action) {
+      const a = String(action || "").toUpperCase();
+      if (a.includes("APPOINTMENT_CONFIRMED")) return "Bay confirmed by warehouse";
+      if (a.includes("HOLD_REQUESTED")) return "Driver picked a bay — waiting for warehouse OK";
+      if (a.includes("HOLD_CREATED")) return "Temporarily held a bay for driver";
+      if (a.includes("HOLD_RELEASED") || a.includes("HOLDS_EXPIRED")) return "Temporary hold expired — bay is open again";
+      if (a.includes("ESCALAT")) return "Needs dispatcher help";
+      if (a.includes("REJECT")) return "Request could not be confirmed";
+      if (a.includes("ETA")) return "Driver sent an arrival update";
+      return String(action || "Update").replaceAll("_", " ").toLowerCase();
+    }
+
+    function vehiclePhase(slot, nowMin) {
+      const st = String(slot.state || "").toUpperCase();
+      if (st === "OVERRUN" || (st === "BLOCKED" && slot.shipment_id)) {
+        return { phase: "delayed", icon: "⏰", label: "Running late · taking longer than planned", pct: 100 };
+      }
+      if (!["BOOKED", "WIP", "PENDING", "REQUESTED", "HELD"].includes(st)) return null;
+      if (["PENDING", "REQUESTED", "HELD"].includes(st) && nowMin >= slot.start) {
+        return { phase: "delayed", icon: "⏰", label: "Running late · waiting for bay approval", pct: 0 };
+      }
+      if (nowMin < slot.start) {
+        return { phase: "inbound", icon: "🚛", label: `On the way · arrives ${toTime(slot.start)}`, pct: 0 };
+      }
+      const span = Math.max(1, slot.end - slot.start);
+      const pct = Math.max(0, Math.min(100, Math.round(((nowMin - slot.start) / span) * 100)));
+      if (nowMin >= slot.end - 15) {
+        return { phase: "outbound", icon: "👋", label: `Moving out · finishes ${toTime(slot.end)}`, pct };
+      }
+      if (nowMin <= slot.start + 10) {
+        return { phase: "arrived", icon: "🅿️", label: "Just arrived at bay", pct };
+      }
+      return { phase: "loading", icon: "📦", label: `Unloading (${pct}% done)`, pct };
+    }
+
+    function applyLinkHighlight(sid) {
+      document.querySelectorAll(".is-linked").forEach((el) => el.classList.remove("is-linked"));
+      document.body.classList.toggle("has-pinned-link", Boolean(pinnedShipment));
+      if (!sid) return;
+      document.querySelectorAll(`[data-shipment="${CSS.escape(sid)}"]`).forEach((el) => {
+        el.classList.add("is-linked");
+      });
+    }
+
+    function extractShipmentId(obj) {
+      if (!obj) return "";
+      if (obj.shipment_id) return String(obj.shipment_id);
+      if (obj.payload && obj.payload.shipment_id) return String(obj.payload.shipment_id);
+      const txt = JSON.stringify(obj);
+      const m = /\bSHP\d+\b/.exec(txt);
+      return m ? m[0] : "";
+    }
+
     function renderDocks(docks) {
+      const grid = $("#dock-timeline");
+      if (!grid) return;
+      const nowMin = parseHHMM(currentDockHHMM());
       const hourLabels = Array.from({length: 28}, (_, i) =>
         `<span>${i % 2 === 0 ? `${String(8 + i / 2).padStart(2, "0")}:00` : ""}</span>`).join("");
       const header = `<div class="time-ruler"><span></span>${hourLabels}</div>`;
       const rows = docks.map((dock) => {
         let cursor = 480;
-        const slotState = 'free'; // default
         const cells = dock.slots.sort((a, b) => a.start - b.start).map((slot) => {
           const gap = Math.max(0, Math.round((slot.start - cursor) / 30));
           const kind = slot.state.toLowerCase();
           const span = Math.max(1, Math.round((slot.end - slot.start) / 30));
-          const title = `${dock.dock} · ${toTime(slot.start)}–${toTime(slot.end)} · ${slot.state}${slot.shipment_id ? ` · ${slot.shipment_id}` : ""}`;
+          const sid = slot.shipment_id || "";
+          const color = shipmentColor(sid);
+          const veh = vehiclePhase(slot, nowMin);
+          const phaseNote = veh ? ` · ${veh.label}` : "";
+          const title = slot.departed_shipment_id
+            ? `${dock.dock} · ${toTime(slot.start)}–${toTime(slot.end)} · Open again (${slot.departed_shipment_id} moved out)`
+            : `${dock.dock} · ${toTime(slot.start)}–${toTime(slot.end)}${sid ? ` · ${sid}` : " · Open"}${phaseNote}`;
+          const progHtml = (veh && veh.pct > 0 && veh.phase === "loading")
+            ? `<span class="slot-progress" style="width:${veh.pct}%" aria-hidden="true"></span>`
+            : "";
+          const vehHtml = veh
+            ? `${progHtml}<span class="slot-veh ${veh.phase}" aria-hidden="true">${veh.icon}</span>`
+            : (slot.departed_shipment_id ? `<span class="slot-veh" style="opacity:0.7;font-size:10px" aria-hidden="true">✅</span>` : "");
+          const attrs = sid
+            ? `class="slot linkable ${escapeHtml(kind)}" data-shipment="${escapeHtml(sid)}" tabindex="0" role="button" aria-pressed="${pinnedShipment === sid ? "true" : "false"}" style="grid-column:span ${span};--link-color:${color}"`
+            : `class="slot ${escapeHtml(kind)}" style="grid-column:span ${span}"`;
           cursor = slot.end;
-          return `${gap ? `<span class="slot-gap" style="grid-column:span ${gap}"></span>` : ""}<span class="slot ${escapeHtml(kind)}" style="grid-column:span ${span}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}"></span>`;
+          return `${gap ? `<span class="slot-gap" style="grid-column:span ${gap}"></span>` : ""}<span ${attrs} title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">${vehHtml}</span>`;
         }).join("");
         const endGap = Math.max(0, Math.round((1320 - cursor) / 30));
         return `<div class="dock-row"><div class="dock-label">${escapeHtml(dock.dock)}<small>${escapeHtml(dock.type)}</small></div>${cells}${endGap ? `<span class="slot-gap" style="grid-column:span ${endGap}"></span>` : ""}</div>`;
       }).join("");
-      grid.innerHTML = header + rows;
+      const nowPct = Math.max(0, Math.min(100, ((nowMin - 480) / (1320 - 480)) * 100));
+      const nowLine = `<div class="atc-now-line" style="left:calc(52px + (100% - 67px) * ${nowPct / 100})" aria-hidden="true"><span class="atc-now-tag">${toTime(nowMin)}</span></div>`;
+      grid.innerHTML = header + rows + nowLine;
+      renderATCStrip(docks, nowMin);
+      applyLinkHighlight(pinnedShipment);
+    }
+
+    function renderATCStrip(docks, nowMin) {
+      const inbound = [], gate = [], outbound = [];
+      for (const dock of docks || []) {
+        for (const slot of dock.slots || []) {
+          if (slot.departed_shipment_id) {
+            outbound.push({
+              sid: slot.departed_shipment_id, dock: dock.dock,
+              time: `${toTime(slot.start)}–${toTime(slot.end)}`,
+              icon: "✓", status: "CLEARED · FREE", cls: ""
+            });
+            continue;
+          }
+          const veh = vehiclePhase(slot, nowMin);
+          if (!veh || !slot.shipment_id) continue;
+          const item = {
+            sid: slot.shipment_id, dock: dock.dock,
+            time: `${toTime(slot.start)}–${toTime(slot.end)}`,
+            icon: veh.icon, status: veh.label, cls: veh.phase === "delayed" ? "delayed" : ""
+          };
+          if (veh.phase === "inbound") inbound.push(item);
+          else if (veh.phase === "outbound") outbound.push(item);
+          else gate.push(item);
+        }
+      }
+      const paint = (id, countId, list, emptyMsg) => {
+        const box = $(id), cnt = $(countId);
+        if (cnt) cnt.textContent = String(list.length);
+        if (!box) return;
+        if (!list.length) {
+          box.innerHTML = `<div class="atc-empty">${emptyMsg}</div>`;
+          return;
+        }
+        box.innerHTML = list.map((it) => {
+          const color = shipmentColor(it.sid);
+          return `<div class="atc-strip linkable ${it.cls}" data-shipment="${escapeHtml(it.sid)}" tabindex="0" role="button" aria-pressed="${pinnedShipment === it.sid ? "true" : "false"}" aria-label="${escapeHtml(`${it.sid} at ${it.dock} ${it.time} ${it.status}`)}" style="--link-color:${color}"><div><div>${it.icon} <strong>${escapeHtml(it.sid)}</strong> → ${escapeHtml(it.dock)}</div><div class="atc-meta" style="margin-top:2px;color:#cbd5e1">${escapeHtml(it.status)}</div></div><span class="atc-meta">${escapeHtml(it.time)}</span></div>`;
+        }).join("");
+      };
+      paint("#atc-inbound", "#atc-in-count", inbound, "No inbound vehicles");
+      paint("#atc-gate", "#atc-gate-count", gate, "No active gate ops");
+      paint("#atc-outbound", "#atc-out-count", outbound, "No departures yet");
     }
 
     function renderFeed(events) {
@@ -439,22 +770,28 @@
         return;
       }
       $("#activity-feed").innerHTML = events.slice(0, 10).map((event) => {
-        const payload = event.payload || {}, shipment = payload.shipment_id ? ` · ${escapeHtml(event.shipment_id)}` : "";
-        const action = String(event.action || "").replaceAll('_', ' ').toLowerCase();
-        const actor = event.actor || 'system';
+        const payload = event.payload || {};
+        const sid = extractShipmentId(event);
+        const color = shipmentColor(sid);
+        const linkPill = sid ? `<span class="link-pill" style="--link-color:${color}">→ ${escapeHtml(sid)}</span>` : "";
+        const action = friendlyAction(event.action);
+        const actor = event.actor === "FACILITY" ? "Warehouse" : event.actor === "SYSTEM" ? "System" : (event.actor || "System");
         const category = /ESCALAT|REJECT|SAFETY/.test(event.action) ? 'alert' : /CONFIRMED|CREATED/.test(event.action) ? 'good' : '';
         const icon = category === 'alert' ? '!' : category === 'good' ? '✓' : '↗';
         const cls = category === 'alert' ? 'activity-icon alert triage' :
                      category === 'good' ? 'activity-icon good dispatch' : 'activity-icon assessment triage';
+        const linkAttrs = sid
+          ? `class="feed-item linkable" data-shipment="${escapeHtml(sid)}" tabindex="0" role="button" aria-pressed="${pinnedShipment === sid ? "true" : "false"}" aria-label="${escapeHtml(`${actor} ${action} linked to ${sid}`)}" style="--link-color:${color}"`
+          : `class="feed-item"`;
 
-          return `<div class="feed-item"><span class="feed-icon ${cls}">${icon}</span><div><div class="feed-text"><strong>${escapeHtml(actor)}</strong> · ${escapeHtml(action)}</div><div class="activity-meta">${escapeHtml(event.time)}</div></div>`;
+        return `<div ${linkAttrs}><span class="feed-icon ${cls}" aria-hidden="true">${icon}</span><div><div class="feed-text"><strong>${escapeHtml(actor)}</strong> · ${escapeHtml(action)}${linkPill}</div><div class="activity-meta">${escapeHtml(event.time)}</div></div></div>`;
       }).join('');
+      applyLinkHighlight(pinnedShipment);
     }
 
-    function escapeHtml(text) {
-      if (typeof text !== 'string') return String(text || '');
-      return text.replace(/[&<>"']/g, (c) => ({'&':'&','<':'<','>':'>','"':'"',"'":'''}[c]));
-    }
+    let sseSource = null;
+    const sseStatus = $("#sse-status");
+    const sseDot = sseStatus ? sseStatus.querySelector(".sse-dot") : { className: "" };
 
     function connectSSE() {
       if (sseSource) { sseSource.close(); sseSource = null; }
@@ -472,15 +809,28 @@
         showToast("SSE live stream connected — marathon active");
       };
 
+      let refreshTimer = null;
+      function scheduleBoardRefresh() {
+        if (refreshTimer) return;
+        refreshTimer = setTimeout(() => {
+          refreshTimer = null;
+          refresh();
+        }, 250);
+      }
+
       es.onmessage = (event) => {
         try {
           const ev = JSON.parse(event.data);
           if (ev.type === "agent_decision") {
             appendAgentEventToTranscript(ev);
+            scheduleBoardRefresh();
+          } else if (ev.type === "board_updated") {
+            scheduleBoardRefresh();
           } else if (ev.type === "sandbox_log") {
             showToast("Sandbox: " + ev.message_text);
           } else if (ev.type === "sandbox_finished") {
             showToast("Marathon finished: " + ev.decision.reason);
+            scheduleBoardRefresh();
           } else if (ev.type === "sandbox_error") {
             showToast("Sandbox error: " + ev.decision.reason);
           }
@@ -602,6 +952,7 @@
           renderDocks(data.docks);
           renderFeed(data.activity);
           renderManifest(data.shipments);
+          renderDriverPopups(data.driver_chats || {});
         }
         if (evResp.ok) {
           const edata = await evResp.json();
@@ -612,6 +963,288 @@
       }
     }
 
-    // Timelapse controls in the topbar
+    // Timelapse controls in the topbar & core dashboard wiring
+    let cachedShipments = [];
+
+    function renderManifest(shipments) {
+      cachedShipments = shipments || [];
+      const q = ($("#shipment-search")?.value || "").trim().toLowerCase();
+      const rows = cachedShipments.filter((s) => {
+        if (!q) return true;
+        return [s.shipment_id, s.driver_id, s.driver_name, s.dock, s.status, s.appointment_status]
+          .some((v) => String(v || "").toLowerCase().includes(q));
+      });
+      const tbody = $("#manifest-body");
+      if (!tbody) return;
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td class="empty-row" colspan="7">No matching shipments.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rows.map((s) => {
+        const sid = s.shipment_id || "";
+        const color = shipmentColor(sid);
+        return `
+        <tr class="linkable" data-shipment="${escapeHtml(sid)}" tabindex="0" role="button" aria-pressed="${pinnedShipment === sid ? "true" : "false"}" aria-label="${escapeHtml(`Trace shipment ${sid} (${s.driver_id || ""})`)}" style="--link-color:${color}">
+          <td><strong>${escapeHtml(sid)}</strong><span class="link-pill" style="--link-color:${color}">→</span></td>
+          <td>${escapeHtml(s.driver_name || s.driver_id || "—")} <small style="color:var(--muted)">${escapeHtml(s.driver_id || "")}</small></td>
+          <td>${escapeHtml(s.eta || "—")}</td>
+          <td>${escapeHtml(s.dock || "—")} ${s.slot_start ? `· ${escapeHtml(s.slot_start)}` : ""}</td>
+          <td><span class="pill">${escapeHtml(s.priority || "—")}</span></td>
+          <td>${escapeHtml(stateLabel(s.status))}</td>
+          <td>${escapeHtml(stateLabel(s.appointment_status || "UNBOOKED"))}</td>
+        </tr>
+      `;
+      }).join("");
+      applyLinkHighlight(pinnedShipment);
+    }
+
+    function formatAgentEventHtml(ev) {
+      const dec = ev.decision || {};
+      const sid = extractShipmentId(ev);
+      const color = shipmentColor(sid);
+      const linkPill = sid ? `<span class="link-pill" style="--link-color:${color}">→ ${escapeHtml(sid)}</span>` : "";
+      const linkAttrs = sid
+        ? `class="feed-item linkable" data-shipment="${escapeHtml(sid)}" tabindex="0" role="button" aria-pressed="${pinnedShipment === sid ? "true" : "false"}" aria-label="${escapeHtml(`Agent ${ev.role || "agent"} linked to ${sid}`)}" style="--link-color:${color}"`
+        : `class="feed-item"`;
+      return `
+        <div ${linkAttrs}>
+          <span class="feed-icon" aria-hidden="true">${escapeHtml((ev.role || "AG").slice(0, 2).toUpperCase())}</span>
+          <div>
+            <div class="feed-text"><strong>${escapeHtml(ev.role || ev.type || "agent")}</strong> · ${escapeHtml(ev.message_text || dec.reason || "")}${linkPill}</div>
+            <div class="activity-meta">${escapeHtml(ev.timestamp || "")}${dec.decision ? ` · ${escapeHtml(dec.decision)}` : ""}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderAgentChannel(events) {
+      const box = $("#agent-transcript");
+      if (!box) return;
+      if (!events || !events.length) {
+        box.innerHTML = `<div class="empty-feed">No agent interactions yet. Send a driver message below to see the triage agent decide.</div>`;
+        return;
+      }
+      box.innerHTML = events.slice(0, 20).map(formatAgentEventHtml).join("");
+    }
+
+    function appendAgentEventToTranscript(ev) {
+      const box = $("#agent-transcript");
+      if (!box) return;
+      if (box.querySelector(".empty-feed")) box.innerHTML = "";
+      box.insertAdjacentHTML("afterbegin", formatAgentEventHtml(ev));
+    }
+
+    function renderTraining(agents) {
+      const grid = $("#training-grid");
+      if (!grid || !agents) return;
+      grid.innerHTML = agents.map((a) => `
+        <div class="training-card">
+          <strong>${escapeHtml(a.name || a.role || "Agent")}</strong>
+          <p style="margin:6px 0 0;color:var(--muted);font-size:0.86rem;">${escapeHtml(a.description || a.role || "")}</p>
+        </div>
+      `).join("");
+    }
+
+    function updateRealtimeClock() {
+      const el = $("#clock");
+      if (!el) return;
+      const nowStr = new Date().toLocaleTimeString("en-IN", {
+        hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Asia/Kolkata"
+      });
+      el.textContent = `${nowStr} IST`;
+    }
+    updateRealtimeClock();
+    setInterval(updateRealtimeClock, 1000);
+
+    let liveSimMin = 765; // starts at 12:45
+    let liveSimRunning = true;
+
+    function currentDockHHMM() {
+      return toTime(liveSimMin);
+    }
+
+    function syncDockTimeUI() {
+      const hhmm = currentDockHHMM();
+      if ($("#dock-time-live")) $("#dock-time-live").textContent = hhmm;
+      if ($("#agent-clock")) $("#agent-clock").textContent = hhmm;
+    }
+
+    async function refresh() {
+      const hhmm = currentDockHHMM();
+      syncDockTimeUI();
+      await fetchBoardAtTime(hhmm);
+      try {
+        const resp = await fetch(`/activity?now=${encodeURIComponent(hhmm)}`, { cache: "no-store" });
+        if (resp.ok) {
+          const data = await resp.json();
+          renderTraining(data.training_agents || []);
+        }
+      } catch (_) {}
+    }
+
+    setInterval(() => {
+      if (!liveSimRunning) return;
+      liveSimMin = liveSimMin >= 1320 ? 480 : liveSimMin + 1;
+      syncDockTimeUI();
+      fetchBoardAtTime(currentDockHHMM());
+    }, 3000);
+
+    $("#dock-time-toggle")?.addEventListener("click", () => {
+      liveSimRunning = !liveSimRunning;
+      const btn = $("#dock-time-toggle");
+      if (btn) {
+        btn.textContent = liveSimRunning ? "⏸ Pause" : "▶ Resume";
+        btn.setAttribute("aria-pressed", String(liveSimRunning));
+        btn.style.color = liveSimRunning ? "#c6f36a" : "#fbbf24";
+      }
+    });
+
+    $("#refresh")?.addEventListener("click", () => { refresh(); showToast("Refreshed"); });
+    $("#feed-refresh")?.addEventListener("click", () => { refresh(); showToast("Activity refreshed"); });
+    $("#time-select")?.addEventListener("change", () => {
+      liveSimMin = parseHHMM($("#time-select")?.value || "12:45");
+      refresh();
+    });
+    $("#shipment-search")?.addEventListener("input", () => renderManifest(cachedShipments));
+    $("#test-send")?.addEventListener("click", async () => {
+      const sender = ($("#test-sender")?.value || "").trim() || "DRV006";
+      const text = ($("#test-text")?.value || "").trim();
+      const now = currentDockHHMM();
+      if (!text) return showToast("Enter a message first");
+      if ($("#test-status")) $("#test-status").textContent = "sending…";
+      try {
+        const r = await fetch("/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ external_id: `ui-${Date.now()}`, sender, text, now, thread_id: `UI-${sender}` }),
+        });
+        const body = await r.json();
+        if ($("#test-status")) $("#test-status").textContent = body.status || `HTTP ${r.status}`;
+        await refresh();
+      } catch (e) {
+        if ($("#test-status")) $("#test-status").textContent = "error";
+        showToast("Send failed: " + e.message);
+      }
+    });
+
+    // Accessible cross-linking across dock slots, activity feed, agent transcript, and manifest
+    function togglePinnedShipment(sid) {
+      pinnedShipment = pinnedShipment === sid ? null : sid;
+      applyLinkHighlight(pinnedShipment);
+      document.querySelectorAll("[data-shipment]").forEach((el) => {
+        el.setAttribute("aria-pressed", el.dataset.shipment === pinnedShipment ? "true" : "false");
+      });
+      showToast(pinnedShipment ? `Tracing ${pinnedShipment} across board (Esc to clear)` : "Cleared shipment trace");
+    }
+
+    document.addEventListener("mouseover", (e) => {
+      if (pinnedShipment) return;
+      const el = e.target.closest("[data-shipment]");
+      if (el) applyLinkHighlight(el.dataset.shipment);
+    });
+    document.addEventListener("mouseout", (e) => {
+      if (pinnedShipment) return;
+      if (e.target.closest("[data-shipment]")) applyLinkHighlight(null);
+    });
+    document.addEventListener("focusin", (e) => {
+      if (pinnedShipment) return;
+      const el = e.target.closest("[data-shipment]");
+      if (el) applyLinkHighlight(el.dataset.shipment);
+    });
+    document.addEventListener("focusout", (e) => {
+      if (pinnedShipment) return;
+      if (e.target.closest("[data-shipment]")) applyLinkHighlight(null);
+    });
+    document.addEventListener("click", (e) => {
+      const el = e.target.closest("[data-shipment]");
+      if (el) togglePinnedShipment(el.dataset.shipment);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && pinnedShipment) {
+        pinnedShipment = null;
+        applyLinkHighlight(null);
+        showToast("Cleared shipment trace");
+        return;
+      }
+      if (e.key === "Enter" || e.key === " ") {
+        const el = e.target.closest("[data-shipment]");
+        if (el) {
+          e.preventDefault();
+          togglePinnedShipment(el.dataset.shipment);
+        }
+      }
+    });
+
+    function renderDriverPopups(chats) {
+      ["DRV001", "DRV002", "DRV006"].forEach((drv) => {
+        const box = document.getElementById(`pop-log-${drv}`);
+        if (!box) return;
+        const msgs = (chats && chats[drv]) || [];
+        if (!msgs.length) {
+          box.innerHTML = `<div class="atc-empty">No messages yet for ${drv}. Send one below.</div>`;
+          return;
+        }
+        box.innerHTML = msgs.map((m) =>
+          `<div class="drv-msg ${m.who === "driver" ? "driver" : "bot"}">${escapeHtml(m.text)}<div class="drv-msg-meta">${escapeHtml(m.time || "")} · ${escapeHtml(m.meta || "")}</div></div>`
+        ).join("");
+        box.scrollTop = box.scrollHeight;
+      });
+    }
+
+    function appendPopupMsg(drv, who, text, meta) {
+      const box = document.getElementById(`pop-log-${drv}`);
+      if (!box) return;
+      const div = document.createElement("div");
+      div.className = `drv-msg ${who}`;
+      div.innerHTML = `${escapeHtml(text)}<div class="drv-msg-meta">${escapeHtml(meta || "")}</div>`;
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function sendFromPopup(drv) {
+      const input = document.getElementById(`pop-in-${drv}`);
+      if (!input) return;
+      const text = input.value.trim();
+      if (!text) return;
+      const now = currentDockHHMM();
+      input.value = "";
+      appendPopupMsg(drv, "driver", text, `${now} · You (${drv})`);
+      try {
+        const r = await fetch("/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            external_id: `pop-${drv}-${Date.now()}`,
+            sender: drv,
+            thread_id: `UI-POP-${drv}`,
+            now,
+            text,
+          }),
+        });
+        const body = await r.json();
+        const reply = body.reply || body.question || body.error || body.status || "Received";
+        appendPopupMsg(drv, "bot", reply, `${now} · Assistant (${body.status || r.status})`);
+        await refresh();
+      } catch (e) {
+        appendPopupMsg(drv, "bot", "Could not reach server: " + e.message, "Error");
+      }
+    }
+
+    ["DRV001", "DRV002", "DRV006"].forEach((drv) => {
+      const inp = document.getElementById(`pop-in-${drv}`);
+      if (inp) {
+        inp.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            sendFromPopup(drv);
+          }
+        });
+      }
+    });
+
+    refresh();
+  </script>
+</body>
+</html>
 
 [Showing lines 1-874 of 902 (50.0KB limit). Use offset=875 to continue.]

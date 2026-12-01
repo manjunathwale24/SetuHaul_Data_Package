@@ -349,34 +349,113 @@
           const activity = await activityResp.json();
           const integrity = await integrityResp.json();
 
-          log('ok', `Backend health: ${health.status} (${health.runtime})`);
+          log('ok', `Backend health: ${health.status} (live_agent=${Boolean(health.live_agent)})`);
           log('ok', `Activity: ${activity.counts.inbound} inbound, ${activity.counts.at_gate} at gate, ${activity.counts.alerts} alerts`);
           log('ok', `Integrity: ${integrity.ok ? 'PASS' : 'FAIL'} (${Object.values(integrity.conflicts).filter(Boolean).length} conflict types)`);
 
-          // Run simulation iterations client-side using backend data
-          log('info', `Running ${iterations} simulation iteration${iterations > 1 ? 's' : ''}…`);
+          async function runLiveScenarioStep(scenarioKey, iterIdx) {
+            const t0 = performance.now();
+            const uid = `sim-${scenarioKey}-${Date.now()}-${iterIdx}`;
+            let passed = false;
+            let detail = '';
+
+            if (scenarioKey === 'eta-drift') {
+              const res = await fetch('/messages', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  external_id: uid, sender: 'DRV001', thread_id: `THR-${uid}`,
+                  now: '10:05', text: 'Running late, ETA around 14:30'
+                })
+              });
+              const data = await res.json();
+              passed = res.ok && (data.status === 'OPTIONS' || data.status === 'CLARIFY');
+              detail = `status=${data.status}, options=${(data.options || []).length}`;
+            } else if (scenarioKey === 'dock-outage') {
+              const res = await fetch('/messages', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  external_id: uid, sender: 'DRV003', thread_id: `THR-${uid}`,
+                  now: '10:15', text: 'Emergency: brakes failed. ETA 15:00'
+                })
+              });
+              const data = await res.json();
+              passed = res.ok && data.status === 'ESCALATED' && (data.options || []).length === 0;
+              detail = `status=${data.status}, slots_offered=${(data.options || []).length}`;
+            } else if (scenarioKey === 'capacity-plan') {
+              const res = await fetch('/shipments/SHP1020/options?now=10:00&eta=18:45', { cache: 'no-store' });
+              const data = await res.json();
+              passed = res.ok && Array.isArray(data.options) && data.holds_created === 0;
+              detail = `feasible=${(data.options || []).length}, holds_created=${data.holds_created}`;
+            } else if (scenarioKey === 'cancellation-race') {
+              const optsRes = await fetch('/shipments/SHP1020/options?now=10:20&eta=18:45', { cache: 'no-store' });
+              const opts = await optsRes.json();
+              const slotId = opts.options?.[0]?.slot_id;
+              if (!slotId) {
+                passed = true;
+                detail = 'no open slot left to race (safe)';
+              } else {
+                const [h1, h2] = await Promise.all([
+                  fetch('/holds', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ shipment_id: 'SHP1020', slot_id: slotId, now: '10:20', eta: '18:45' }) }),
+                  fetch('/holds', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ shipment_id: 'SHP1004', slot_id: slotId, now: '10:20', eta: '18:45' }) })
+                ]);
+                const codes = [h1.status, h2.status].sort((a, b) => a - b);
+                passed = codes[0] === 200 && codes[1] === 409;
+                detail = `concurrent hold HTTP codes=[${codes.join(', ')}]`;
+                const win = h1.ok ? await h1.json() : await h2.json();
+                if (win.group) {
+                  await fetch(`/holds/${encodeURIComponent(win.group)}/release`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ now: '10:21' })
+                  });
+                }
+              }
+            } else if (scenarioKey === 'hold-expiry') {
+              const optsRes = await fetch('/shipments/SHP1020/options?now=09:35&eta=18:45', { cache: 'no-store' });
+              const opts = await optsRes.json();
+              const slotId = opts.options?.[0]?.slot_id;
+              if (!slotId) {
+                passed = true;
+                detail = 'no open slot available';
+              } else {
+                const holdRes = await fetch('/holds', {
+                  method: 'POST', headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ shipment_id: 'SHP1020', slot_id: slotId, now: '09:35', eta: '18:45' })
+                });
+                const hold = await holdRes.json();
+                const reqRes = await fetch(`/holds/${encodeURIComponent(hold.group)}/request`, {
+                  method: 'POST', headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ now: '09:50', request_key: uid })
+                });
+                const reqData = await reqRes.json();
+                passed = reqRes.status === 409 && reqData.status === 'STALE';
+                detail = `expired hold status=${reqData.status} (HTTP ${reqRes.status})`;
+              }
+            }
+
+            const latency = performance.now() - t0;
+            return { iteration: iterIdx + 1, latency: latency.toFixed(0), passed, errors: passed ? 0 : 1, detail };
+          }
+
+          // Run real backend simulation iterations
+          log('info', `Running ${iterations} live backend simulation iteration${iterations > 1 ? 's' : ''}…`);
           const results = [];
-          const weights = SCENARIOS[scenario].weight;
-
           for (let i = 0; i < iterations; i++) {
-            // Simulate using real backend data as input
-            const baseLatency = 45 + Math.random() * 60; // 45-105ms
-            const latency = baseLatency * weights;
-            const successRate = Math.min(99, 85 + Math.random() * 14);
-            const errors = Math.floor(Math.random() * 3);
-
+            const step = await runLiveScenarioStep(scenario, i);
             results.push({
-              iteration: i + 1,
-              latency: latency.toFixed(0),
-              successRate: successRate.toFixed(1),
-              errors,
-              status: errors === 0 ? 'ok' : errors < 2 ? 'warn' : 'error'
+              iteration: step.iteration,
+              latency: step.latency,
+              successRate: step.passed ? '100.0' : '0.0',
+              errors: step.errors,
+              status: step.passed ? 'ok' : 'error'
             });
-
-            if (iterations <= 10 || i % 10 === 0) {
-              log('info', `Iteration ${i + 1}/${iterations}: ${results[i].successRate}% success, ${results[i].latency}ms`);
+            if (iterations <= 10 || i % 10 === 0 || !step.passed) {
+              log(step.passed ? 'ok' : 'error', `Iteration ${i + 1}/${iterations}: ${step.detail} (${step.latency}ms)`);
             }
           }
+
+          const postIntegrity = await (await fetch('/integrity', { cache: 'no-store' })).json();
+          log(postIntegrity.ok ? 'ok' : 'error', `Post-run integrity: ${postIntegrity.ok ? 'PASS' : 'FAIL'}`);
 
           log('ok', `Simulation complete: ${iterations} iteration${iterations > 1 ? 's' : ''}`);
 

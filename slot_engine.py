@@ -177,7 +177,7 @@ class SlotEngine:
 
     # ----- feasibility ----------------------------------------------------
     def check(self, shipment_id: str, eta: int, *, now: int, not_before: int | None = None,
-              finish_by: int | None = None) -> list[SlotCheck]:
+              finish_by: int | None = None, allow_rule005: bool = False) -> list[SlotCheck]:
         """Every slot start with the reasons it is or is not feasible for this shipment.
 
         A load whose unload is longer than one slot needs the following slot(s) on the
@@ -217,7 +217,7 @@ class SlotEngine:
                     reasons.append("already started")
                 if not_before is not None and start < not_before:
                     reasons.append(f"before requested {hhmm(not_before)}")
-                if start >= last_start:
+                if not allow_rule005 and start >= last_start:
                     reasons.append(f"RULE005 no new start at/after {hhmm(last_start)} without approval")
                 if finish_by is not None and finish > finish_by:
                     reasons.append(f"unload ends {hhmm(finish)} after driver limit {hhmm(finish_by)}")
@@ -318,6 +318,49 @@ class SlotEngine:
                 self.db.execute("ROLLBACK")
             raise
 
+    def _swap_appointment(self, shipment_id: str, slot_id: str, *, now: int, warehouse_ref: str,
+                          source: str, cancel_reason: str) -> str:
+        old = self.db.execute(
+            "SELECT appointment_id FROM appointments WHERE shipment_id=? AND is_current=1",
+            (shipment_id,)).fetchone()
+        if old:
+            self.db.execute(
+                "UPDATE appointments SET appointment_status='CANCELLED', is_current=0, cancelled_at=?,"
+                " cancellation_reason=?, updated_at=? WHERE appointment_id=?",
+                (ts(now), cancel_reason, ts(now), old["appointment_id"]))
+        new_id = f"APT-NEW-{shipment_id[-4:]}-{now}-{uuid4().hex[:8]}"
+        self.db.execute(
+            "INSERT INTO appointments(appointment_id, shipment_id, slot_id, appointment_status, booking_source,"
+            " is_current, booked_at, confirmed_at, replaced_appointment_id, warehouse_confirmation_ref, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (new_id, shipment_id, slot_id, "CONFIRMED", source, 1, ts(now), ts(now),
+             old["appointment_id"] if old else None, warehouse_ref, ts(now)))
+        return new_id
+
+    def assign_exception(self, shipment_id: str, slot_id: str, eta: int, *, now: int, warehouse_ref: str,
+                         not_before: int | None = None, finish_by: int | None = None) -> tuple[bool, str]:
+        """Coordinator manual override (allows RULE005 late starts while still enforcing all physical/capacity rules)."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.expire_holds(now)
+            check = {c.slot_ids[0]: c for c in self.check(
+                shipment_id, eta, now=now, not_before=not_before, finish_by=finish_by, allow_rule005=True
+            )}.get(slot_id)
+            if check is None or not check.feasible:
+                self.db.execute("ROLLBACK")
+                return False, "; ".join(check.reasons if check else ["slot missing"])
+            new_id = self._swap_appointment(
+                shipment_id, slot_id, now=now, warehouse_ref=warehouse_ref,
+                source="MANUAL_OVERRIDE", cancel_reason="Replaced by coordinator RULE005 exception")
+            self.db.execute(
+                "UPDATE slot_holds SET state='RELEASED' WHERE shipment_id=? AND state IN ('HELD','REQUESTED')",
+                (shipment_id,))
+            self.db.execute("COMMIT")
+            return True, new_id
+        except sqlite3.IntegrityError as exc:
+            self.db.execute("ROLLBACK")
+            return False, f"constraint rejected override: {exc}"
+
     def confirm(self, shipment_id: str, group: str, eta: int, *, now: int, warehouse_ref: str,
                 not_before: int | None = None, finish_by: int | None = None) -> tuple[bool, str]:
         """Facility accepted. Re-check feasibility, then replace the current appointment atomically."""
@@ -338,21 +381,9 @@ class SlotEngine:
                 self.db.execute("COMMIT")
                 self.rechecks_failed += 1
                 return False, "; ".join(check.reasons if check else ["slot missing"])
-            old = self.db.execute(
-                "SELECT appointment_id FROM appointments WHERE shipment_id=? AND is_current=1",
-                (shipment_id,)).fetchone()
-            if old:
-                self.db.execute(
-                    "UPDATE appointments SET appointment_status='CANCELLED', is_current=0, cancelled_at=?,"
-                    " cancellation_reason='Replaced after driver exception', updated_at=? WHERE appointment_id=?",
-                    (ts(now), ts(now), old["appointment_id"]))
-            new_id = f"APT-NEW-{shipment_id[-4:]}-{now}-{uuid4().hex[:8]}"
-            self.db.execute(
-                "INSERT INTO appointments(appointment_id, shipment_id, slot_id, appointment_status, booking_source,"
-                " is_current, booked_at, confirmed_at, replaced_appointment_id, warehouse_confirmation_ref, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (new_id, shipment_id, first, "CONFIRMED", "DRIVER_CHAT", 1, ts(now), ts(now),
-                 old["appointment_id"] if old else None, warehouse_ref, ts(now)))
+            new_id = self._swap_appointment(
+                shipment_id, first, now=now, warehouse_ref=warehouse_ref,
+                source="DRIVER_CHAT", cancel_reason="Replaced after driver exception")
             changed = self.db.execute(
                 "UPDATE slot_holds SET state='CONFIRMED' WHERE group_key=? AND shipment_id=? AND state='REQUESTED'",
                 (group, shipment_id))

@@ -6,6 +6,8 @@ __pycache__
 *.html
 !dashboard.html
 !deployment_dashboard.html
+!simulation.html
+!uat.html
 *.json
 *.pdf
 *.png

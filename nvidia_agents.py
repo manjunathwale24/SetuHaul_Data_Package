@@ -220,12 +220,13 @@ def _post(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             with urlopen(req, timeout=timeout) as resp:
-                if resp.status != 200:
+                status = getattr(resp, "status", 200)
+                if isinstance(status, int) and status != 200:
                     body = resp.read().decode("utf-8")
-                    if resp.status in RETRYABLE_HTTP_CODES and attempt < MAX_ATTEMPTS:
+                    if status in RETRYABLE_HTTP_CODES and attempt < MAX_ATTEMPTS:
                         time.sleep(2 ** attempt)
                         continue
-                    raise NVIDIAClientError(f"HTTP {resp.status}: {body}")
+                    raise NVIDIAClientError(f"HTTP {status}: {body}")
                 return json.loads(resp.read().decode("utf-8"))
         except (HTTPError, URLError) as exc:
             if attempt == MAX_ATTEMPTS:
@@ -234,31 +235,60 @@ def _post(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
     raise NVIDIAClientError("Unexpected retry exhaustion")
 
 
+def _extract_choice_text(resp: dict[str, Any]) -> str:
+    choices = resp.get("choices") or []
+    if not choices:
+        raise NVIDIAClientError("Model returned no choices")
+    choice = choices[0]
+    if choice.get("finish_reason") == "length":
+        raise NVIDIAClientError("Model output hit the token limit before completing")
+    content = (choice.get("message") or {}).get("content")
+    if not content or not isinstance(content, str) or not content.strip():
+        raise NVIDIAClientError("Model returned no text answer")
+    return content
+
+
 def ask_agent(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
-    """Ask an NVIDIA agent for a decision. Falls back to deterministic fast path on error."""
+    """Ask an NVIDIA agent for a structured JSON decision."""
     if role not in SYSTEM_PROMPTS:
         raise NVIDIAClientError(f"Unknown agent role: {role}")
 
     payload = {
         "model": os.environ.get("NVIDIA_MODEL_ID", DEFAULT_MODEL),
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPTS[role]},
-            {"role": "system", "content": OUTPUT_INSTRUCTIONS},
+            {"role": "system", "content": f"{SYSTEM_PROMPTS[role]}\n\n{OUTPUT_INSTRUCTIONS}"},
             {"role": "user", "content": json.dumps(scenario)},
         ],
         "temperature": 0.0,
-        "max_tokens": 1024,
+        "max_tokens": 4096,
+        "response_format": {"type": "json_object"},
     }
 
-    try:
-        resp = _post(payload, timeout=30.0)
-        content = resp["choices"][0]["message"]["content"]
-        if content is None:
-            raise NVIDIAClientError("Model returned empty content")
-        return parse_agent_response(content)
-    except Exception:
-        # Any error (timeout, network, parse) -> deterministic fallback
-        return _fast_decide(role, scenario)
+    resp = _post(payload, timeout=float(os.environ.get("NVIDIA_TIMEOUT", "10.0")))
+    content = _extract_choice_text(resp)
+    return parse_agent_response(content)
+
+
+def chat_text(
+    system: str,
+    user: str,
+    *,
+    temperature: float = 0.2,
+    max_tokens: int = 1024,
+    timeout: float = 30.0,
+) -> str:
+    """Send a free-text chat completion request and return the assistant text."""
+    payload = {
+        "model": os.environ.get("NVIDIA_MODEL_ID", DEFAULT_MODEL),
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    resp = _post(payload, timeout=timeout)
+    return _extract_choice_text(resp).strip()
 
 
 def _fast_decide(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
@@ -266,10 +296,11 @@ def _fast_decide(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
     from guards import feasible_option_ids, feasible_slot_ids
 
     if role == AgentRole.TRIAGE:
-        report = scenario.get("report", {})
+        raw_report = scenario.get("report")
+        report = raw_report if isinstance(raw_report, dict) else {}
         report_type = report.get("type") or scenario.get("type", "OTHER")
         source = report.get("source") or scenario.get("source", "DRIVER")
-        message = report.get("message") or scenario.get("message", "")
+        message = report.get("message") or (raw_report if isinstance(raw_report, str) else scenario.get("message", ""))
         facility_status = report.get("facility_status") or scenario.get("facility_status", "ACTIVE")
         verified_dock_event = report.get("verified_dock_event") or scenario.get("verified_dock_event")
         gate_checkin = report.get("gate_checkin") or scenario.get("gate_checkin")
