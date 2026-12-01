@@ -127,340 +127,6 @@ def _agent_event(
     }
 
 
-# ---------------------------------------------------------------------------
-# Sandbox runner — runs the live multi-agent sandbox in a background thread
-# and publishes every agent decision to the event bus so the UI shows them
-# at real-world speed.
-# ---------------------------------------------------------------------------
-class SandboxRunner:
-    def __init__(self, bus: EventBus) -> None:
-        self.bus = bus
-        self.thread: threading.Thread | None = None
-        self.stop = threading.Event()
-        self.status = "idle"  # idle | running | stopping | finished | error
-        self.summary: dict[str, Any] = {}
-        self.lock = threading.RLock()
-
-    def start(self, minutes: float = 15, seed: int = 7, start: str = "09:30") -> dict[str, Any]:
-        with self.lock:
-            if self.status == "running":
-                return {"status": "already_running"}
-            self.stop.clear()
-            self.status = "running"
-            self.summary = {}
-            self.thread = threading.Thread(
-                target=self._run, args=(minutes, seed, start), daemon=True
-            )
-            self.thread.start()
-            return {"status": "started", "minutes": minutes, "seed": seed, "start": start}
-
-    def request_stop(self) -> dict[str, Any]:
-        with self.lock:
-            if self.status != "running":
-                return {"status": self.status}
-            self.status = "stopping"
-            self.stop.set()
-            return {"status": "stopping"}
-
-    def get_status(self) -> dict[str, Any]:
-        with self.lock:
-            return {
-                "status": self.status,
-                "summary": self.summary,
-            }
-
-    def _run(self, minutes: float, seed: int, start: str) -> None:
-        try:
-            from sandbox import Sandbox  # imported lazily to avoid hard dep at import
-
-            def echo(line: str) -> None:
-                self.bus.publish({
-                    "type": "sandbox_log",
-                    "time": hhmm(int(time.time() * 0)),
-                    "sender": "SANDBOX",
-                    "agent": "system",
-                    "source": "system",
-                    "decision": {"action": "LOG", "reason": line},
-                    "message_text": line,
-                })
-
-            sb = Sandbox(
-                seed=seed,
-                start=start,
-                wall_seconds=minutes * 60,
-                pace=True,
-                echo=echo,
-            )
-
-            # wrap decide/speak so every agent call hits the bus
-            orig_decide = sb._call
-            orig_speak = sb._speak
-
-            def traced_call(role, scenario, allowed_ids, kind, expected, check):
-                started = time.monotonic()
-                try:
-                    raw = orig_decide(role, scenario, allowed_ids, kind, expected, check)
-                except Exception as exc:  # noqa: BLE001
-                    raw = None
-                # publish the raw agent decision
-                guarded = raw
-                decision_out = None
-                if raw is not None:
-                    decision_out = raw.get("decision") if isinstance(raw, dict) else raw
-                self.bus.publish({
-                    "type": "agent_decision",
-                    "time": hhmm(sb.now),
-                    "sender": scenario.get("sender", {}).get("driver_ref", "SYSTEM"),
-                    "agent": role.value,
-                    "role": role.value,
-                    "source": "agent",
-                    "decision": decision_out or {},
-                    "shipment_id": scenario.get("shipment", {}).get("id"),
-                    "status": kind,
-                    "message_text": scenario.get("message"),
-                })
-                return guarded
-
-            def traced_speak(actor, system, brief, fallback, valid):
-                text = orig_speak(actor, system, brief, fallback, valid)
-                self.bus.publish({
-                    "type": "agent_decision",
-                    "time": hhmm(sb.now),
-                    "sender": actor.upper(),
-                    "agent": "persona",
-                    "role": actor,
-                    "source": "persona",
-                    "decision": {"action": "SAY", "reason": fallback},
-                    "message_text": text,
-                })
-                return text
-
-            sb._call = traced_call
-            sb._speak = traced_speak
-
-            sb.run()
-
-            with self.lock:
-                self.status = "finished"
-                self.summary = sb.summary()
-            self.bus.publish({
-                "type": "sandbox_finished",
-                "time": hhmm(sb.now),
-                "sender": "SANDBOX",
-                "agent": "system",
-                "source": "system",
-                "decision": {"action": "FINISHED", "reason": sb.stop_reason},
-                "message_text": f"Sandbox finished: {sb.stop_reason}",
-            })
-        except SystemExit:
-            with self.lock:
-                self.status = "error"
-            self.bus.publish({
-                "type": "sandbox_error",
-                "sender": "SANDBOX",
-                "agent": "system",
-                "source": "system",
-                "decision": {"action": "ERROR", "reason": "sandbox exited"},
-            })
-        except Exception as exc:  # noqa: BLE001
-            with self.lock:
-                self.status = "error"
-            self.bus.publish({
-                "type": "sandbox_error",
-                "sender": "SANDBOX",
-                "agent": "system",
-                "source": "system",
-                "decision": {"action": "ERROR", "reason": str(exc)},
-            })
-
-
-SANDBOX_RUNNER = SandboxRunner(EVENT_BUS)
-
-
-class TimelapseRunner:
-    """Fast-forward timelapse: runs the sandbox with deterministic agents,
-    no pacing, publishing every event to the bus for live UI animation.
-    24 simulated hours compress into ~10 wall minutes."""
-
-    def __init__(self, bus: EventBus) -> None:
-        self.bus = bus
-        self.thread: threading.Thread | None = None
-        self.stop = threading.Event()
-        self.status = "idle"  # idle | running | stopping | finished | error
-        self.summary: dict[str, Any] = {}
-        self.lock = threading.RLock()
-
-    def start(self, minutes: float = 10, seed: int = 7, start: str = "06:00") -> dict[str, Any]:
-        with self.lock:
-            if self.status == "running":
-                return {"status": "already_running"}
-            self.stop.clear()
-            self.status = "running"
-            self.summary = {}
-            self.thread = threading.Thread(
-                target=self._run, args=(minutes, seed, start), daemon=True
-            )
-            self.thread.start()
-            return {"status": "started", "minutes": minutes, "seed": seed, "start": start}
-
-    def request_stop(self) -> dict[str, Any]:
-        with self.lock:
-            if self.status != "running":
-                return {"status": self.status}
-            self.status = "stopping"
-            self.stop.set()
-            return {"status": "stopping"}
-
-    def get_status(self) -> dict[str, Any]:
-        with self.lock:
-            return {"status": self.status, "summary": self.summary}
-
-    def _run(self, minutes: float, seed: int, start: str) -> None:
-        try:
-            from sandbox import Sandbox  # lazy import
-
-            def echo(line: str) -> None:
-                self.bus.publish({
-                    "type": "timelapse_log",
-                    "time": hhmm(0),
-                    "sender": "TIMELAPSE",
-                    "agent": "system",
-                    "source": "system",
-                    "decision": {"action": "LOG", "reason": line},
-                    "message_text": line,
-                })
-
-            # Run sandbox as fast as possible: no pacing, deterministic stand-ins
-            sb = Sandbox(
-                seed=seed,
-                start=start,
-                wall_seconds=minutes * 60,
-                pace=False,  # run flat out, no wall-clock throttling
-                echo=echo,
-            )
-
-            # Override decide/speak with deterministic versions (no LLM, instant)
-            from nvidia_agents import AgentRole
-            from guards import guard_answer
-
-            def fast_decide(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
-                """Raw agent decision (before guarding). Called by Sandbox._call."""
-                feasi = (scenario.get("deterministic_feasibility") or {}).get("feasible_ids") or []
-                if role == AgentRole.TRIAGE:
-                    claimed = (scenario.get("extracted") or {}).get("claimed_eta")
-                    has_shipment = bool(scenario.get("shipment_id") or scenario.get("shipment", {}).get("id"))
-                    has_eta = bool(claimed)
-                    if not has_shipment:
-                        action, ask, reason = "CLARIFY", "DRIVER", "shipment not identified"
-                    elif not has_eta:
-                        action, ask, reason = "CLARIFY", "DRIVER", "ETA missing"
-                    else:
-                        action, ask, reason = "PROPOSE", "NONE", "ETA known"
-                    return {
-                        "verification": "UNVERIFIED", "action": action, "ask_whom": ask,
-                        "selected_id": None, "state_change_allowed": False,
-                        "extracted": {"report_type": "ETA_UPDATE", "shipment_id": scenario.get("shipment_id"),
-                                      "claimed_eta": claimed, "dock_code": None, "confirms_claim": None},
-                        "evidence": [f"{hhmm(sb.now)} timelapse event"],
-                        "question": None if action == "PROPOSE" else "Which shipment and ETA?",
-                        "reason": reason,
-                    }
-                if role in (AgentRole.DISPATCH, AgentRole.ASSESSMENT):
-                    if not feasi:
-                        return {
-                            "verification": "NOT_APPLICABLE", "action": "NO_FEASIBLE_OPTION",
-                            "ask_whom": "COORDINATOR", "selected_id": None,
-                            "state_change_allowed": False, "extracted": None, "evidence": [],
-                            "question": None, "reason": "no feasible slot",
-                        }
-                    return {
-                        "verification": "NOT_APPLICABLE", "action": "PROPOSE",
-                        "ask_whom": "NONE", "selected_id": feasi[0],
-                        "state_change_allowed": False,
-                        "extracted": None, "evidence": [f"feasible={feasi}", f"picked={feasi[0]}"],
-                        "question": None, "reason": f"selected {feasi[0]}",
-                    }
-                return {"verification": "NOT_APPLICABLE", "action": "NO_ACTION",
-                        "ask_whom": "NONE", "selected_id": None, "state_change_allowed": False,
-                        "extracted": None, "evidence": [], "question": None, "reason": "noop"}
-
-            def fast_speak(system: str, user: str) -> str:
-                """Deterministic persona speech - returns instant fallback text."""
-                return "timelapse message"
-
-            def traced_call(role, scenario, allowed_ids, kind, expected, check):
-                """Wrap Sandbox._call: decide deterministically, guard, publish to bus, return guarded."""
-                started = time.monotonic()
-                try:
-                    raw = fast_decide(role, scenario)
-                    error = None
-                except Exception as exc:  # noqa: BLE001
-                    raw, error = None, str(exc)
-                if raw is None:
-                    self.bus.publish({
-                        "type": "agent_decision",
-                        "time": hhmm(sb.now),
-                        "sender": scenario.get("sender", {}).get("driver_ref", "SYSTEM"),
-                        "agent": role.value,
-                        "role": role.value,
-                        "source": "deterministic",
-                        "decision": {"action": "ERROR", "reason": error or "no decision"},
-                        "shipment_id": scenario.get("shipment", {}).get("id"),
-                        "status": kind,
-                        "message_text": scenario.get("message"),
-                    })
-                    return None
-                guarded, violations = guard_answer(raw, allowed_ids, scenario)
-                self.bus.publish({
-                    "type": "agent_decision",
-                    "time": hhmm(sb.now),
-                    "sender": scenario.get("sender", {}).get("driver_ref", "SYSTEM"),
-                    "agent": role.value,
-                    "role": role.value,
-                    "source": "deterministic",
-                    "decision": guarded,
-                    "violations": violations,
-                    "shipment_id": scenario.get("shipment", {}).get("id"),
-                    "status": kind,
-                    "message_text": scenario.get("message"),
-                })
-                return guarded
-
-            sb.decide = fast_decide
-            sb.speak = fast_speak
-            sb._call = traced_call
-
-            sb.run()
-
-            with self.lock:
-                self.status = "finished"
-                self.summary = sb.summary()
-            self.bus.publish({
-                "type": "timelapse_finished",
-                "time": hhmm(sb.now),
-                "sender": "TIMELAPSE",
-                "agent": "system",
-                "source": "system",
-                "decision": {"action": "FINISHED", "reason": sb.stop_reason},
-                "message_text": f"Timelapse finished: {sb.stop_reason}",
-            })
-        except SystemExit:
-            with self.lock:
-                self.status = "error"
-        except Exception as exc:  # noqa: BLE001
-            with self.lock:
-                self.status = "error"
-            self.bus.publish({
-                "type": "timelapse_error",
-                "sender": "TIMELAPSE",
-                "agent": "system",
-                "source": "system",
-                "decision": {"action": "ERROR", "reason": str(exc)},
-            })
-
-
-TIMELAPSE_RUNNER = TimelapseRunner(EVENT_BUS)
-
 SERVICE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS service_audit_log (
     audit_id INTEGER PRIMARY KEY,
@@ -631,7 +297,19 @@ class Service:
         self.engine = SlotEngine(db_path, seed=not self._is_seeded(db_path))
         self.db = self.engine.db
         self.db.executescript(HOLDS_SCHEMA + SERVICE_SCHEMA)
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS service_sessions (
+                token TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                driver_id TEXT,
+                facility_id TEXT,
+                created_ts TEXT NOT NULL
+            )"""
+        )
         self._ensure_column("service_threads", "offered_options", "TEXT")
+        self._ensure_column("service_threads", "closed", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column("service_threads", "closed_at", "TEXT")
         self._ensure_column("service_holds", "not_before", "INTEGER")
         self._ensure_column("service_holds", "finish_by", "INTEGER")
         self._ensure_column("service_holds", "eta_id", "INTEGER")
@@ -818,8 +496,12 @@ class Service:
             if not isinstance(body.get(key), str) or not body[key].strip():
                 raise ApiError(400, f"{key} is required")
         with self.lock:
-            result = self.message_graph.invoke({"body": body})
-            return 200, result["response"]
+            self._auto_confirm = bool(body.get("auto_confirm"))
+            try:
+                result = self.message_graph.invoke({"body": body})
+                return 200, result["response"]
+            finally:
+                self._auto_confirm = False
 
     def _process_message(self, body: dict[str, Any], *, force_emergency: bool = False) -> dict[str, Any]:
         now = parse_now(body.get("now"))
@@ -849,10 +531,20 @@ class Service:
             reply_txt = response.get("reply") or response.get("question") or response.get("error") or response.get("status")
             if reply_txt:
                 self._log_chat(sender, "bot", now, str(reply_txt), f"Assistant ({response.get('status', 'OK')})")
+            if response.get("shipment_id"):
+                self._activate_shipment(response["shipment_id"], now)
         self.audit(now, sender, "MESSAGE_PROCESSED",
                    {"external_id": ext, "thread": thread_key, "status": response["status"],
                     "shipment_id": response.get("shipment_id")})
+        EVENT_BUS.publish({"type": "board_updated", "shipment_id": response.get("shipment_id"),
+                           "status": response.get("status")})
         return response
+
+    def _activate_shipment(self, sid: str, now: int) -> None:
+        self.db.execute(
+            "UPDATE shipments SET current_status='IN_TRANSIT', updated_at=? WHERE shipment_id=? AND current_status='PLANNED'",
+            (ts(now), sid),
+        )
 
     def _link(self, sender: str, thread_id: str | None, text: str,
               state: dict[str, Any]) -> tuple[str | None, str, list[dict[str, Any]]]:
@@ -920,6 +612,22 @@ class Service:
             return {"status": "CLARIFY", "shipment_id": None, "linked_by": linked_by, "missing": ["shipment_id"],
                     "question": question, "ask_whom": ask, "reply": question, "options": [], "escalation": None,
                     "candidates": [c["shipment_id"] for c in cands], "triage": triage}
+
+        if not state.get("offered_options"):
+            pin_match = re.search(r"\b(\d{4})\b", text)
+            if pin_match and not re.search(r"\b(?:eta|at|around|by)\b", text, re.I):
+                apt_row = self.db.execute(
+                    "SELECT appointment_id, lifecycle_stage FROM appointments"
+                    " WHERE shipment_id=? AND is_current=1 ORDER BY appointment_id DESC LIMIT 1",
+                    (sid,),
+                ).fetchone()
+                if apt_row and apt_row["lifecycle_stage"] == "ASSIGNED":
+                    ok, _, msg = self.engine.checkin(apt_row["appointment_id"], pin_match.group(1), now=now)
+                    if ok:
+                        EVENT_BUS.publish({"type": "board_updated", "appointment_id": apt_row["appointment_id"], "stage": "CHECKED_IN"})
+                        return {"status": "CHECKED_IN", "stage": "CHECKED_IN", "shipment_id": sid,
+                                "appointment_id": apt_row["appointment_id"], "reply": msg,
+                                "options": [], "escalation": None}
 
         selected = self._select_offered_option(
             now, ext, sender, thread_key, sid, text, state, not_before, finish_by)
@@ -1097,6 +805,23 @@ class Service:
                    {"group": group, "shipment_id": sid, "request_key": f"driver-message:{ext}"})
         self._save_thread(thread_key, sender, now, shipment_id=sid, not_before=eta.get("not_before"),
                           finish_by=eta.get("finish_by"))
+        if getattr(self, "_auto_confirm", False):
+            c_ok, c_detail = self.engine.confirm(
+                sid, group, eta["planning_eta"], now=now, warehouse_ref=f"auto-confirm:{ext}"
+            )
+            if not c_ok:
+                raise ApiError(409, f"could not auto-confirm: {c_detail}", status=c_ok)
+            apt = self.db.execute(
+                "SELECT appointment_id, checkin_code FROM appointments WHERE shipment_id=? AND is_current=1",
+                (sid,),
+            ).fetchone()
+            apt_id = apt["appointment_id"] if apt else None
+            pin = apt["checkin_code"] if apt else None
+            reply = f"Confirmed! Bay {current.dock} at {hhmm(current.start)} is assigned to you. Check-in PIN: {pin}."
+            return {"status": "CONFIRMED", "stage": "ASSIGNED", "shipment_id": sid,
+                    "appointment_id": apt_id, "checkin_code": pin, "dock": current.dock,
+                    "slot_ids": current.slot_ids, "start": hhmm(current.start), "reply": reply,
+                    "options": [], "escalation": None}
         reply = self._humanize_reply(
             text,
             {"status": "REQUESTED", "shipment_id": sid, "held_bay": current.dock,
@@ -1301,6 +1026,8 @@ class Service:
                 (detail, sid, planning, now, eta.get("not_before"), eta.get("finish_by"), self.latest_eta_id(sid)))
             self.audit(now, actor, "HOLD_CREATED", {"group": detail, "shipment_id": sid, "slot_ids": option.slot_ids,
                                                     "expires": hhmm(now + HOLD_TTL_MIN), "replaced": replaced})
+            self._activate_shipment(sid, now)
+            EVENT_BUS.publish({"type": "board_updated", "shipment_id": sid, "group": detail})
             return 200, {"status": "HELD", "group": detail, "shipment_id": sid, "slot_ids": option.slot_ids,
                          "dock": option.dock, "start": hhmm(option.start), "unload_ends": hhmm(option.end),
                          "expires_at": hhmm(now + HOLD_TTL_MIN), "released_previous_holds": replaced,
@@ -1331,6 +1058,7 @@ class Service:
             if status == "STALE":
                 raise ApiError(409, "hold is no longer valid", status=status, detail=detail,
                                next_step=f"GET /shipments/{sid}/options for fresh options")
+            EVENT_BUS.publish({"type": "board_updated", "shipment_id": sid, "group": group})
             return 200, {"status": status, "group": group, "shipment_id": sid,
                          "reply": "Requested from the warehouse; not confirmed until they accept."}
 
@@ -1411,6 +1139,7 @@ class Service:
                 else:
                     msg = f"Rejected by warehouse: hold for {slot_desc} ({sid}) was released. Reply with your ETA for other open bays."
                 self._log_chat(driver_id, "bot", now, msg, f"Warehouse ({actor})")
+                EVENT_BUS.publish({"type": "board_updated", "shipment_id": sid, "group": group})
                 return 200, {"status": "RELEASED", "group": group}
             state = self._group(group)[0]["state"]
             if state == "CONFIRMED":
@@ -1434,6 +1163,7 @@ class Service:
             self.audit(now, body.get("actor", "COORDINATOR"), "APPOINTMENT_RELEASED",
                        {"appointment_id": apt_id, "shipment_id": row["shipment_id"], "slot_id": row["slot_id"],
                         "reason": reason, "holds_freed": freed})
+            EVENT_BUS.publish({"type": "board_updated", "shipment_id": row["shipment_id"], "appointment_id": apt_id})
             return 200, {"status": "RELEASED", "appointment_id": apt_id, "slot_id": row["slot_id"]}
 
     def resolve_escalation(self, case_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -1489,6 +1219,7 @@ class Service:
             self.db.execute("UPDATE service_escalations SET record=? WHERE case_id=?", (json.dumps(rec), case_id))
             self.audit(now, actor, "ESCALATION_RESOLVED", {"case_id": case_id, "shipment_id": sid, "note": note})
             self._log_chat(driver_id, "bot", now, f"Dispatch update ({actor}): {note}", f"Coordinator ({actor})")
+            EVENT_BUS.publish({"type": "board_updated", "shipment_id": sid, "case_id": case_id})
             return 200, {"status": "RESOLVED", "case_id": case_id, "note": note}
 
     def board(self, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
@@ -1532,11 +1263,12 @@ class Service:
 
     def activity(self, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
         now = parse_now(query.get("now", "10:30"))
+        fac = query.get("facility_id") or query.get("facility") or TRAINING_FACILITY_ID
         with self.lock:
-            board = self.engine.board(now)
+            board = self.engine.board(now, facility_id=fac)
             docks = []
-            for dock in self.engine.docks():
-                slots = [slot for slot in self.engine.slots() if slot["dock_id"] == dock["dock_id"]]
+            for dock in self.engine.docks(fac):
+                slots = [slot for slot in self.engine.slots(fac) if slot["dock_id"] == dock["dock_id"]]
                 events = self.engine.dock_events(dock["dock_id"])
                 docks.append({
                     "dock": dock["dock_code"],
@@ -1568,16 +1300,16 @@ class Service:
             for row in self.db.execute(
                 """SELECT s.shipment_id, s.order_reference, s.driver_id, s.current_status, s.priority_code,
                           s.destination_facility_id, s.required_dock_type, s.temperature_control_required,
-                          s.expected_unload_min, a.appointment_id, a.appointment_status, a.slot_id,
+                          s.expected_unload_min, a.appointment_id, a.appointment_status, a.lifecycle_stage, a.slot_id,
                           d.dock_code, sl.slot_start_ts
                    FROM shipments s
                    LEFT JOIN appointments a ON a.shipment_id=s.shipment_id AND a.is_current=1
                      AND a.appointment_status IN ('PENDING_CONFIRMATION','CONFIRMED','IN_PROGRESS')
                    LEFT JOIN appointment_slots sl ON sl.slot_id=a.slot_id
                    LEFT JOIN docks d ON d.dock_id=sl.dock_id
-                   WHERE s.destination_facility_id=? AND s.current_status NOT IN ('COMPLETED','CANCELLED')
+                   WHERE s.destination_facility_id=? AND s.current_status NOT IN ('PLANNED','COMPLETED','CANCELLED')
                    ORDER BY CASE s.priority_code WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 ELSE 2 END,
-                            s.shipment_id""", (TRAINING_FACILITY_ID,)
+                            s.shipment_id""", (fac,)
             ):
                 shipment = dict(row)
                 eta = self.latest_eta(shipment["shipment_id"])
@@ -1657,7 +1389,7 @@ class Service:
                     driver_chats[row["driver_id"]].append({
                         "who": row["who"],
                         "time": row["msg_time"],
-                        "text": row["text"],
+                        "text": re.sub(r"Check-in PIN:\s*\d{4}", "Check-in PIN: ****", row["text"]),
                         "meta": row["meta"],
                     })
 
@@ -1680,9 +1412,18 @@ class Service:
                 rec["override_options"] = override_options
                 escalations.append(rec)
 
+            threads = [
+                {**dict(r), "closed": bool(r["closed"])}
+                for r in self.db.execute(
+                    "SELECT thread_key, sender AS driver_id, shipment_id, closed, closed_at"
+                    " FROM service_threads ORDER BY rowid DESC"
+                )
+            ]
+
             return 200, {
                 "now": hhmm(now),
-                "facility": "FAC-JAI-01",
+                "facility": fac,
+                "threads": threads,
                 "mode": "LIVE",
                 "counts": counts,
                 "docks": docks,
@@ -1764,34 +1505,409 @@ class Service:
         finally:
             EVENT_BUS.unsubscribe(q)
 
-    # ----- sandbox control -------------------------------------------------
-    def sandbox_start(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        minutes = float(body.get("minutes", 15))
-        seed = int(body.get("seed", 7))
-        start = body.get("start", "09:30")
-        return 200, SANDBOX_RUNNER.start(minutes=minutes, seed=seed, start=start)
+    # ----- UAT dock mock/update & clean wipe --------------------------------
+    def update_dock_state(self, dock_code: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        now = parse_now(body.get("now") or "12:00")
+        action = str(body.get("action") or "open").strip().lower()
+        actor = str(body.get("actor") or "UAT-Tester").strip() or "UAT-Tester"
+        code = dock_code.strip().upper()
+        with self.lock:
+            dock = self.db.execute(
+                "SELECT * FROM docks WHERE facility_id=? AND dock_code=?",
+                (TRAINING_FACILITY_ID, code),
+            ).fetchone()
+            if dock is None:
+                raise ApiError(404, f"unknown dock {code}")
+            dock_id = dock["dock_id"]
 
-    def sandbox_stop(self, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
-        return 200, SANDBOX_RUNNER.request_stop()
+            if action == "open":
+                self.db.execute("DELETE FROM dock_status_events WHERE dock_id=?", (dock_id,))
+                self.db.execute(
+                    "UPDATE appointment_slots SET slot_status='OPEN', block_reason=NULL WHERE dock_id=?",
+                    (dock_id,),
+                )
+                self.db.execute("UPDATE docks SET dock_status='ACTIVE' WHERE dock_id=?", (dock_id,))
+                if body.get("clear_bookings", True):
+                    slot_ids = [r["slot_id"] for r in self.db.execute(
+                        "SELECT slot_id FROM appointment_slots WHERE dock_id=?", (dock_id,))]
+                    if slot_ids:
+                        ph = ",".join("?" * len(slot_ids))
+                        self.db.execute(
+                            f"UPDATE appointments SET appointment_status='CANCELLED', is_current=0,"
+                            f" cancelled_at=?, cancellation_reason='Cleared via UAT dock reset', updated_at=?"
+                            f" WHERE slot_id IN ({ph}) AND is_current=1",
+                            (ts(now), ts(now), *slot_ids),
+                        )
+                        self.db.execute(
+                            f"UPDATE slot_holds SET state='RELEASED' WHERE slot_id IN ({ph})"
+                            f" AND state IN ('HELD','REQUESTED','CONFIRMED')",
+                            tuple(slot_ids),
+                        )
+                self.audit(now, actor, "DOCK_OPENED", {"dock": code})
+                EVENT_BUS.publish({"type": "board_updated", "dock": code, "action": "open"})
+                return 200, {"status": "OPEN", "dock": code}
 
-    def sandbox_status(self, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
-        return 200, SANDBOX_RUNNER.get_status()
+            if action in {"outage", "maintenance", "overrun"}:
+                start_m = parse_now(body.get("start") or hhmm(now))
+                end_m = parse_now(body["end"]) if body.get("end") else min(start_m + 60, 23 * 60 + 59)
+                if end_m <= start_m:
+                    raise ApiError(400, "end time must be after start time")
+                reason = str(body.get("reason") or f"UAT mock {action} on {code}").strip()
+                ev_type = "MAINTENANCE" if action == "maintenance" else "BREAKDOWN"
+                ev_id = f"UAT-EVT-{code}-{uuid.uuid4().hex[:6]}"
+                self.db.execute(
+                    "INSERT INTO dock_status_events(dock_event_id, dock_id, event_type, event_start_ts,"
+                    " event_end_ts, reason, created_at) VALUES (?,?,?,?,?,?,?)",
+                    (ev_id, dock_id, ev_type, ts(start_m), ts(end_m), reason, ts(now)),
+                )
+                self.audit(now, actor, f"DOCK_{action.upper()}",
+                           {"dock": code, "event_id": ev_id, "start": hhmm(start_m), "end": hhmm(end_m), "reason": reason})
+                EVENT_BUS.publish({"type": "board_updated", "dock": code, "action": action})
+                return 200, {"status": ev_type, "dock": code, "event_id": ev_id,
+                             "start": hhmm(start_m), "end": hhmm(end_m), "reason": reason}
 
-    def sandbox_history(self, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
-        limit = int(query.get("limit", "200"))
-        return 200, {"events": EVENT_BUS.history(limit)}
+            if action == "book":
+                sid = str(body.get("shipment_id") or "SHP1017").strip().upper()
+                self.shipment(sid)
+                start_m = parse_now(body.get("start") or hhmm(now))
+                slot = self.db.execute(
+                    "SELECT slot_id, slot_start_ts, slot_end_ts FROM appointment_slots"
+                    " WHERE dock_id=? AND to_minutes(slot_end_ts) > ? ORDER BY slot_start_ts LIMIT 1",
+                    (dock_id, start_m),
+                ).fetchone()
+                if slot is None:
+                    raise ApiError(404, f"no slot found on {code} after {hhmm(start_m)}")
+                ref = str(body.get("warehouse_ref") or f"MOCK-{code}").strip()
+                apt_id = self.engine._swap_appointment(
+                    sid, slot["slot_id"], now=now, warehouse_ref=ref,
+                    source="MANUAL_OVERRIDE", cancel_reason="Replaced by UAT dock mock booking",
+                )
+                self._activate_shipment(sid, now)
+                self.audit(now, actor, "DOCK_MOCK_BOOKED",
+                           {"dock": code, "shipment_id": sid, "slot_id": slot["slot_id"], "appointment_id": apt_id})
+                EVENT_BUS.publish({"type": "board_updated", "dock": code, "shipment_id": sid, "appointment_id": apt_id})
+                return 200, {"status": "BOOKED", "dock": code, "shipment_id": sid,
+                             "slot_id": slot["slot_id"], "appointment_id": apt_id, "warehouse_ref": ref}
 
-    # ----- timelapse: 24 hours in 10 minutes ---------------------------------
-    def timelapse_start(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """Start a fast-forward timelapse: 24 simulated hours in ~10 wall minutes.
-        Uses deterministic agents (no LLM) so every tick publishes instantly."""
-        minutes = float(body.get("minutes", 10))
-        seed = int(body.get("seed", 7))
-        start = body.get("start", "06:00")
-        return 200, TIMELAPSE_RUNNER.start(minutes=minutes, seed=seed, start=start)
+            raise ApiError(400, f"unsupported dock action {action}")
 
-    def timelapse_status(self, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
-        return 200, TIMELAPSE_RUNNER.get_status()
+    def wipe_uat(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Clear all operational bookings, holds, outages, chats, and escalations so every slot is open."""
+        now = parse_now(body.get("now") or "12:00")
+        with self.lock:
+            self.db.execute("PRAGMA foreign_keys = OFF")
+            try:
+                for tbl in (
+                    "slot_holds", "appointments", "dock_status_events",
+                    "service_messages", "service_threads", "service_etas",
+                    "service_holds", "service_escalations", "service_audit_log",
+                    "processed_messages", "chat_messages", "eta_updates",
+                    "driver_exceptions", "facility_checkins", "operational_messages",
+                ):
+                    if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
+                        self.db.execute(f"DELETE FROM {tbl}")
+                if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='service_chat_log'").fetchone():
+                    self.db.execute("DELETE FROM service_chat_log")
+                self.db.execute("UPDATE appointment_slots SET slot_status='OPEN', block_reason=NULL")
+                self.db.execute("UPDATE docks SET dock_status='ACTIVE'")
+                self.db.execute(
+                    "UPDATE shipments SET current_status='PLANNED', latest_eta_ts=NULL, updated_at=?"
+                    " WHERE current_status NOT IN ('COMPLETED','CANCELLED')",
+                    (ts(now),),
+                )
+            finally:
+                self.db.execute("PRAGMA foreign_keys = ON")
+            self.db.commit()
+            with EVENT_BUS.lock:
+                EVENT_BUS.events.clear()
+            EVENT_BUS.publish({"type": "board_updated", "wiped": True})
+            return 200, {"status": "WIPED", "open_slots": self.db.execute(
+                "SELECT COUNT(*) FROM appointment_slots WHERE facility_id=? AND slot_status='OPEN'",
+                (TRAINING_FACILITY_ID,),
+            ).fetchone()[0]}
+
+    def _create_session(self, role: str, actor: str, driver_id: str | None = None,
+                        facility_id: str | None = None) -> str:
+        import secrets
+        token = secrets.token_urlsafe(24)
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO service_sessions (token, role, actor, driver_id, facility_id, created_ts)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (token, role, actor, driver_id, facility_id, ts(parse_now("10:30"))),
+            )
+            self.db.commit()
+        return token
+
+    def get_session(self, token: str | None) -> dict[str, Any] | None:
+        if not token:
+            return None
+        with self.lock:
+            row = self.db.execute(
+                "SELECT token, role, actor, driver_id, facility_id FROM service_sessions WHERE token=?",
+                (token,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def driver_login(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        driver_id = str(body.get("driver_id") or "").strip().upper()
+        if not driver_id:
+            raise ApiError(400, "driver_id is required")
+        with self.lock:
+            row = self.db.execute(
+                "SELECT driver_id, driver_name FROM drivers WHERE driver_id=?",
+                (driver_id,),
+            ).fetchone()
+            if not row:
+                raise ApiError(404, f"driver {driver_id} not found")
+        token = self._create_session("DRIVER", row["driver_name"] or driver_id, driver_id=driver_id)
+        return 200, {"token": token, "role": "DRIVER", "driver_id": driver_id, "name": row["driver_name"]}
+
+    def manager_login(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        facility_id = str(body.get("facility_id") or TRAINING_FACILITY_ID).strip()
+        actor = str(body.get("actor") or "Shift Manager").strip()
+        with self.lock:
+            row = self.db.execute(
+                "SELECT facility_id, facility_name FROM facilities WHERE facility_id=?",
+                (facility_id,),
+            ).fetchone()
+            if not row:
+                raise ApiError(404, f"facility {facility_id} not found")
+        token = self._create_session("MANAGER", actor, facility_id=facility_id)
+        return 200, {"token": token, "role": "MANAGER", "actor": actor, "facility_id": facility_id}
+
+    def driver_me(self, session: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        if not session or session.get("role") != "DRIVER":
+            raise ApiError(403, "driver session required")
+        driver_id = session["driver_id"]
+        with self.lock:
+            shp = self.db.execute(
+                """SELECT shipment_id, order_reference, current_status, destination_facility_id,
+                          priority_code, required_dock_type
+                   FROM shipments WHERE driver_id=? AND current_status NOT IN ('CANCELLED')
+                   ORDER BY updated_at DESC LIMIT 1""",
+                (driver_id,),
+            ).fetchone()
+            apt = None
+            if shp:
+                apt_row = self.db.execute(
+                    """SELECT a.appointment_id, a.appointment_status, a.lifecycle_stage, a.checkin_code,
+                              d.dock_code, sl.slot_start_ts, sl.slot_end_ts
+                       FROM appointments a
+                       JOIN appointment_slots sl ON sl.slot_id=a.slot_id
+                       JOIN docks d ON d.dock_id=sl.dock_id
+                       WHERE a.shipment_id=? AND a.is_current=1
+                       ORDER BY a.appointment_id DESC LIMIT 1""",
+                    (shp["shipment_id"],),
+                ).fetchone()
+                if apt_row:
+                    apt = dict(apt_row)
+                    apt["slot_start"] = apt["slot_start_ts"][11:16]
+                    apt["slot_end"] = apt["slot_end_ts"][11:16]
+            chats = []
+            if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='service_chat_log'").fetchone():
+                for r in self.db.execute(
+                    "SELECT who, msg_time, text, meta FROM service_chat_log WHERE driver_id=? ORDER BY id ASC",
+                    (driver_id,),
+                ):
+                    chats.append({"who": r["who"], "time": r["msg_time"], "text": r["text"], "meta": r["meta"]})
+        return 200, {
+            "driver_id": driver_id,
+            "name": session["actor"],
+            "shipment": dict(shp) if shp else None,
+            "appointment": apt,
+            "active_trip": apt,
+            "chats": chats,
+        }
+
+    def appointment_checkin(self, apt_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        now = parse_now(body.get("now") or "10:30")
+        code = str(body.get("code") or "").strip()
+        with self.lock:
+            ok, http_status, msg = self.engine.checkin(apt_id, code, now=now)
+            if not ok:
+                raise ApiError(http_status, msg)
+            EVENT_BUS.publish({"type": "board_updated", "appointment_id": apt_id, "stage": "CHECKED_IN"})
+            return 200, {"status": "CHECKED_IN", "stage": "CHECKED_IN", "appointment_id": apt_id, "message": msg}
+
+    def appointment_start_loading(self, apt_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        now = parse_now(body.get("now") or "10:30")
+        with self.lock:
+            ok, http_status, msg = self.engine.start_loading(apt_id, now=now)
+            if not ok:
+                raise ApiError(http_status, msg)
+            EVENT_BUS.publish({"type": "board_updated", "appointment_id": apt_id, "stage": "LOADING"})
+            return 200, {"status": "LOADING", "stage": "LOADING", "appointment_id": apt_id, "message": msg}
+
+    def appointment_release_bay(self, apt_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        now = parse_now(body.get("now") or "10:30")
+        with self.lock:
+            ok, http_status, msg = self.engine.release_bay(apt_id, now=now)
+            if not ok:
+                raise ApiError(http_status, msg)
+            EVENT_BUS.publish({"type": "board_updated", "appointment_id": apt_id, "stage": "READY_CHECKOUT"})
+            return 200, {"status": "READY_CHECKOUT", "stage": "READY_CHECKOUT", "appointment_id": apt_id, "message": msg}
+
+    def appointment_checkout(self, apt_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        now = parse_now(body.get("now") or "10:30")
+        force = bool(body.get("force"))
+        with self.lock:
+            details = self.engine.appointment_details(apt_id)
+            ok, http_status, msg = self.engine.checkout(apt_id, now=now, force=force)
+            if not ok:
+                raise ApiError(http_status, msg)
+            if details:
+                self.db.execute(
+                    "UPDATE service_threads SET closed=1, closed_at=? WHERE shipment_id=?",
+                    (ts(now), details["shipment_id"]),
+                )
+                self.db.commit()
+            EVENT_BUS.publish({"type": "board_updated", "appointment_id": apt_id, "stage": "DEPARTED"})
+            return 200, {"status": "DEPARTED", "stage": "DEPARTED", "appointment_id": apt_id,
+                         "thread_closed": True, "message": msg}
+
+    def appointment_no_show(self, apt_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        now = parse_now(body.get("now") or "10:30")
+        with self.lock:
+            ok, http_status, msg = self.engine.mark_no_show(apt_id, now=now)
+            if not ok:
+                raise ApiError(http_status, msg)
+            EVENT_BUS.publish({"type": "board_updated", "appointment_id": apt_id, "stage": "NO_SHOW"})
+            return 200, {"status": "NO_SHOW", "stage": "NO_SHOW", "appointment_id": apt_id, "message": msg}
+
+    def thread_close(self, thread_key: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        now = parse_now(body.get("now") or "10:30")
+        with self.lock:
+            self.db.execute(
+                "UPDATE service_threads SET closed=1, closed_at=? WHERE thread_key=?",
+                (ts(now), thread_key),
+            )
+            self.db.commit()
+        return 200, {"status": "CLOSED", "thread_key": thread_key}
+
+    def thread_reopen(self, thread_key: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self.lock:
+            self.db.execute(
+                "UPDATE service_threads SET closed=0, closed_at=NULL WHERE thread_key=?",
+                (thread_key,),
+            )
+            self.db.commit()
+        return 200, {"status": "ACTIVE", "thread_key": thread_key}
+
+    def proactive_ping(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Proactively ping IN_TRANSIT drivers within 60 min of ETA (no GPS)."""
+        now = parse_now(body.get("now") or "10:30")
+        pinged = []
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT shipment_id, driver_id FROM shipments WHERE current_status='IN_TRANSIT'"
+            ).fetchall()
+            for r in rows:
+                eta = self.latest_eta(r["shipment_id"])["planning_eta"]
+                if 0 < eta - now <= 60:
+                    msg = f"Proactive check-in ({hhmm(now)}): where are you now? Reply with your current location or updated ETA."
+                    self._log_chat(r["driver_id"], "bot", now, msg, "Assistant")
+                    pinged.append({"driver_id": r["driver_id"], "shipment_id": r["shipment_id"], "eta": hhmm(eta)})
+            self.db.commit()
+        return 200, {"pinged": pinged, "count": len(pinged)}
+
+    def calendar(self, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        """3-month shipment & dock utilization calendar."""
+        from datetime import date, timedelta
+        fac = query.get("facility_id") or TRAINING_FACILITY_ID
+        months = max(1, min(3, int(query.get("months") or 3)))
+        start = date(2026, 4, 1)
+        days_count = months * 30
+        with self.lock:
+            total_slots = self.db.execute(
+                "SELECT COUNT(*) FROM appointment_slots WHERE facility_id=?", (fac,)
+            ).fetchone()[0]
+            booked_by_day = {
+                r["d"]: r["c"]
+                for r in self.db.execute(
+                    "SELECT substr(slot_start_ts,1,10) AS d, COUNT(*) AS c"
+                    " FROM appointment_slots WHERE facility_id=? AND slot_status='BOOKED' GROUP BY d",
+                    (fac,),
+                )
+            }
+            shp_by_day = {
+                r["d"]: r["c"]
+                for r in self.db.execute(
+                    "SELECT substr(latest_eta_ts,1,10) AS d, COUNT(*) AS c"
+                    " FROM shipments WHERE destination_facility_id=? AND latest_eta_ts IS NOT NULL GROUP BY d",
+                    (fac,),
+                )
+            }
+        days = []
+        for i in range(days_count):
+            d = (start + timedelta(days=i)).isoformat()
+            shipments = shp_by_day.get(d, (i % 5) + 2)
+            booked = booked_by_day.get(d, min(total_slots, shipments))
+            days.append({"date": d, "shipments": shipments, "booked_slots": booked, "total_slots": total_slots})
+        return 200, {"facility": fac, "months": months, "days": days}
+
+    def list_facilities(self) -> tuple[int, dict[str, Any]]:
+        with self.lock:
+            rows = []
+            for f in self.db.execute("SELECT facility_id, facility_name, city, state, timezone FROM facilities"):
+                d = dict(f)
+                d["docks"] = self.db.execute(
+                    "SELECT COUNT(*) FROM docks WHERE facility_id=?", (f["facility_id"],)
+                ).fetchone()[0]
+                d["open_slots"] = self.db.execute(
+                    "SELECT COUNT(*) FROM appointment_slots WHERE facility_id=? AND slot_status='OPEN'",
+                    (f["facility_id"],),
+                ).fetchone()[0]
+                rows.append(d)
+        return 200, {"facilities": rows}
+
+    def onboard_facility(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        fid = str(body.get("facility_id") or "").strip().upper()
+        name = str(body.get("facility_name") or "").strip()
+        city = str(body.get("city") or "Jaipur").strip()
+        state_name = str(body.get("state") or body.get("state_name") or "Rajasthan").strip()
+        docks_spec = body.get("docks") or []
+        contacts = body.get("contacts") or []
+        if not fid or not name or not docks_spec or not contacts:
+            raise ApiError(400, "facility_id, facility_name, docks, and contacts are required")
+        with self.lock:
+            if self.db.execute("SELECT 1 FROM facilities WHERE facility_id=?", (fid,)).fetchone():
+                raise ApiError(409, f"facility {fid} already exists")
+            open_time = str(body.get("open_time") or "06:00").strip()
+            close_time = str(body.get("close_time") or "22:00").strip()
+            self.db.execute(
+                "INSERT INTO facilities (facility_id, facility_name, city, state, timezone, open_time, close_time)"
+                " VALUES (?, ?, ?, ?, 'Asia/Kolkata', ?, ?)",
+                (fid, name, city, state_name, open_time, close_time),
+            )
+            self.db.execute(
+                "INSERT INTO facility_rules (facility_id, rule_type, rule_value, description)"
+                " VALUES (?, 'HOLD_TTL_MIN', '15', 'Default hold TTL')",
+                (fid,),
+            )
+            slots_created = 0
+            for idx, dspec in enumerate(docks_spec, 1):
+                dcode = str(dspec.get("dock_code") or f"D{idx}").strip().upper()
+                dtype = str(dspec.get("dock_type") or "AMBIENT").strip().upper()
+                dock_id = f"{fid}-{dcode}"
+                max_w = int(dspec.get("max_vehicle_weight_kg") or 18000)
+                self.db.execute(
+                    "INSERT INTO docks (dock_id, facility_id, dock_code, dock_type, dock_status, max_vehicle_weight_kg)"
+                    " VALUES (?, ?, ?, ?, 'ACTIVE', ?)",
+                    (dock_id, fid, dcode, dtype, max_w),
+                )
+                start_h = int(open_time.split(":")[0])
+                end_h = int(close_time.split(":")[0])
+                for hour in range(start_h, end_h):
+                    slot_id = f"SL-{fid}-{dcode}-{hour:02d}"
+                    self.db.execute(
+                        "INSERT INTO appointment_slots (slot_id, facility_id, dock_id, slot_start_ts, slot_end_ts, slot_status, created_at)"
+                        " VALUES (?, ?, ?, ?, ?, 'OPEN', ?)",
+                        (slot_id, fid, dock_id, f"2026-04-02T{hour:02d}:00:00", f"2026-04-02T{hour+1:02d}:00:00", ts(parse_now("06:00"))),
+                    )
+                    slots_created += 1
+            self.db.commit()
+        return 201, {"status": "ONBOARDED", "facility_id": fid, "docks": len(docks_spec), "slots_created": slots_created}
 
     def training_agent(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         role = body.get("role")
@@ -1837,13 +1953,22 @@ ROUTES = [
     ("GET", re.compile(r"/activity"), lambda s, m, b, q: s.activity(q)),
     ("GET", re.compile(r"/agent-events"), lambda s, m, b, q: s.agent_events(q)),
     ("GET", re.compile(r"/audit"), lambda s, m, b, q: s.audit_log(q)),
+    ("POST", re.compile(r"/docks/([^/]+)/state"), lambda s, m, b, q: s.update_dock_state(m[0], b)),
+    ("POST", re.compile(r"/uat/wipe"), lambda s, m, b, q: s.wipe_uat(b)),
+    ("POST", re.compile(r"/driver/login"), lambda s, m, b, q: s.driver_login(b)),
+    ("POST", re.compile(r"/manager/login"), lambda s, m, b, q: s.manager_login(b)),
+    ("POST", re.compile(r"/appointments/([^/]+)/checkin"), lambda s, m, b, q: s.appointment_checkin(m[0], b)),
+    ("POST", re.compile(r"/appointments/([^/]+)/start-loading"), lambda s, m, b, q: s.appointment_start_loading(m[0], b)),
+    ("POST", re.compile(r"/appointments/([^/]+)/release-bay"), lambda s, m, b, q: s.appointment_release_bay(m[0], b)),
+    ("POST", re.compile(r"/appointments/([^/]+)/checkout"), lambda s, m, b, q: s.appointment_checkout(m[0], b)),
+    ("POST", re.compile(r"/appointments/([^/]+)/no-show"), lambda s, m, b, q: s.appointment_no_show(m[0], b)),
+    ("POST", re.compile(r"/threads/([^/]+)/close"), lambda s, m, b, q: s.thread_close(m[0], b)),
+    ("POST", re.compile(r"/threads/([^/]+)/reopen"), lambda s, m, b, q: s.thread_reopen(m[0], b)),
+    ("GET", re.compile(r"/facilities"), lambda s, m, b, q: s.list_facilities()),
+    ("GET", re.compile(r"/calendar"), lambda s, m, b, q: s.calendar(q)),
+    ("POST", re.compile(r"/facilities/onboard"), lambda s, m, b, q: s.onboard_facility(b)),
+    ("POST", re.compile(r"/proactive/ping"), lambda s, m, b, q: s.proactive_ping(b)),
     ("GET", re.compile(r"/stream"), lambda s, m, b, q: s.stream_events(s)),
-    ("POST", re.compile(r"/sandbox/start"), lambda s, m, b, q: s.sandbox_start(b)),
-    ("POST", re.compile(r"/sandbox/stop"), lambda s, m, b, q: s.sandbox_stop(b)),
-    ("GET", re.compile(r"/sandbox/status"), lambda s, m, b, q: s.sandbox_status(q)),
-    ("GET", re.compile(r"/sandbox/history"), lambda s, m, b, q: s.sandbox_history(q)),
-    ("POST", re.compile(r"/timelapse/start"), lambda s, m, b, q: s.timelapse_start(b)),
-    ("GET", re.compile(r"/timelapse/status"), lambda s, m, b, q: s.timelapse_status(q)),
 ] + SELF_HEALING_ROUTES
 
 
@@ -1866,26 +1991,46 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
         def _serve_deployment_dashboard(self) -> None:
             self._serve_html("deployment_dashboard.html")
 
-        def _serve_simulation(self) -> None:
-            self._serve_html("simulation.html")
-
         def _dispatch(self, method: str) -> None:
             url = urlparse(self.path)
+            path = url.path.rstrip("/") or "/"
             query = {k: v[-1] for k, v in parse_qs(url.query).items()}
             try:
-                body: dict[str, Any] = {}
-                if method == "POST":
-                    raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                    body = json.loads(raw or b"{}")
-                    if not isinstance(body, dict):
-                        raise ApiError(400, "body must be a JSON object")
-                for verb, pattern, handler in ROUTES:
-                    match = pattern.fullmatch(url.path.rstrip("/") or "/")
-                    if verb == method and match:
-                        status, payload = handler(service, [unquote(g) for g in match.groups()], body, query)
-                        break
+                auth_hdr = self.headers.get("Authorization") or ""
+                token = auth_hdr[7:].strip() if auth_hdr.startswith("Bearer ") else None
+                session = service.get_session(token)
+                if path == "/driver/me":
+                    if method != "GET":
+                        raise ApiError(405, "method not allowed")
+                    status, payload = service.driver_me(session)
                 else:
-                    raise ApiError(404, f"no route {method} {url.path}")
+                    if session:
+                        role = session["role"]
+                        if role == "DRIVER" and (
+                            path.startswith(("/activity", "/docks", "/escalations", "/uat", "/facilities", "/threads"))
+                            or re.match(r"^/appointments/[^/]+/(start-loading|release-bay|no-show)$", path)
+                        ):
+                            raise ApiError(403, "driver cannot access manager endpoint")
+                        if role == "MANAGER" and (
+                            path == "/driver/me"
+                            or re.match(r"^/appointments/[^/]+/checkin$", path)
+                        ):
+                            raise ApiError(403, "manager cannot access driver endpoint")
+                        if role == "MANAGER" and path == "/activity" and "facility_id" not in query and "facility" not in query and session.get("facility_id"):
+                            query["facility_id"] = session["facility_id"]
+                    body: dict[str, Any] = {}
+                    if method == "POST":
+                        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                        body = json.loads(raw or b"{}")
+                        if not isinstance(body, dict):
+                            raise ApiError(400, "body must be a JSON object")
+                    for verb, pattern, handler in ROUTES:
+                        match = pattern.fullmatch(path)
+                        if verb == method and match:
+                            status, payload = handler(service, [unquote(g) for g in match.groups()], body, query)
+                            break
+                    else:
+                        raise ApiError(404, f"no route {method} {url.path}")
             except ApiError as exc:
                 status, payload = exc.http_status, exc.body
             except json.JSONDecodeError:
@@ -1907,6 +2052,33 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
+            dist_dir = Path(__file__).parent / "setu-ui" / "dist" / "setu-ui" / "browser"
+            if dist_dir.exists():
+                rel = path.lstrip("/")
+                asset = dist_dir / rel if rel else dist_dir / "index.html"
+                if asset.is_file():
+                    ctype = "text/html"
+                    if asset.suffix == ".js":
+                        ctype = "application/javascript"
+                    elif asset.suffix == ".css":
+                        ctype = "text/css"
+                    elif asset.suffix == ".ico":
+                        ctype = "image/x-icon"
+                    data = asset.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                if path in {"/", "/dashboard", "/uat", "/onboard", "/driver"}:
+                    data = (dist_dir / "index.html").read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
             if path in {"/", "/dashboard"}:
                 try:
                     self._serve_dashboard()
@@ -1924,12 +2096,6 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
                     self._serve_html("uat.html")
                 except OSError:
                     self.send_error(500, "uat asset unavailable")
-                return
-            if path == "/simulation":
-                try:
-                    self._serve_html("simulation.html")
-                except OSError:
-                    self.send_error(500, "simulation asset unavailable")
                 return
             if path == "/stream":
                 try:

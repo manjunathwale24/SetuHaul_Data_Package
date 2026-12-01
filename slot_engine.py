@@ -8,7 +8,9 @@ committed. Times are minutes since midnight on 4 Aug 2026 (Asia/Kolkata).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hmac
 from pathlib import Path
+import secrets
 import sqlite3
 import tempfile
 import threading
@@ -94,6 +96,17 @@ class SlotEngine:
         if "request_fingerprint" not in columns:
             self.db.execute(
                 "ALTER TABLE processed_messages ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT ''")
+        apt_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(appointments)")}
+        for col, decl in (
+            ("lifecycle_stage", "TEXT DEFAULT 'ASSIGNED'"),
+            ("checkin_code", "TEXT"),
+            ("checked_in_at", "TEXT"),
+            ("loading_started_at", "TEXT"),
+            ("released_at", "TEXT"),
+            ("departed_at", "TEXT"),
+        ):
+            if col not in apt_cols:
+                self.db.execute(f"ALTER TABLE appointments ADD COLUMN {col} {decl}")
         self.db.execute("PRAGMA foreign_keys = ON")
         self.rechecks_failed = 0
 
@@ -108,22 +121,22 @@ class SlotEngine:
             raise KeyError(shipment_id)
         return dict(row)
 
-    def rule(self, rule_type: str) -> str | None:
+    def rule(self, rule_type: str, facility_id: str = FACILITY) -> str | None:
         row = self.db.execute(
             "SELECT rule_value FROM facility_rules WHERE facility_id=? AND rule_type=? AND active_flag=1",
-            (FACILITY, rule_type),
+            (facility_id, rule_type),
         ).fetchone()
         return row["rule_value"] if row else None
 
-    def docks(self) -> list[dict[str, Any]]:
+    def docks(self, facility_id: str = FACILITY) -> list[dict[str, Any]]:
         return [dict(r) for r in self.db.execute(
-            "SELECT * FROM docks WHERE facility_id=? ORDER BY dock_code", (FACILITY,))]
+            "SELECT * FROM docks WHERE facility_id=? ORDER BY dock_code", (facility_id,))]
 
-    def slots(self) -> list[dict[str, Any]]:
+    def slots(self, facility_id: str = FACILITY) -> list[dict[str, Any]]:
         return [dict(r) for r in self.db.execute(
             """SELECT sl.*, d.dock_code, d.dock_type, d.supports_refrigerated, d.max_vehicle_weight_kg
                FROM appointment_slots sl JOIN docks d USING (dock_id)
-               WHERE sl.facility_id=? ORDER BY d.dock_code, sl.slot_start_ts""", (FACILITY,))]
+               WHERE sl.facility_id=? ORDER BY d.dock_code, sl.slot_start_ts""", (facility_id,))]
 
     def dock_events(self, dock_id: str) -> list[dict[str, Any]]:
         return [dict(r) for r in self.db.execute(
@@ -184,10 +197,11 @@ class SlotEngine:
         same dock as well, so long unloads never silently overrun into the next truck.
         """
         shp = self.shipment(shipment_id)
-        last_start = to_minutes(self.rule("LAST_NEW_START_TIME") or "23:59")
-        heavy_kg = int(self.rule("HEAVY_DOCK_REQUIRED_KG") or 10**9)
+        fac = shp["destination_facility_id"]
+        last_start = to_minutes(self.rule("LAST_NEW_START_TIME", fac) or "23:59")
+        heavy_kg = int(self.rule("HEAVY_DOCK_REQUIRED_KG", fac) or 10**9)
         by_dock: dict[str, list[dict[str, Any]]] = {}
-        for slot in self.slots():
+        for slot in self.slots(fac):
             by_dock.setdefault(slot["dock_id"], []).append(slot)
         overruns = self.overrun_claims()
         checks = []
@@ -329,13 +343,186 @@ class SlotEngine:
                 " cancellation_reason=?, updated_at=? WHERE appointment_id=?",
                 (ts(now), cancel_reason, ts(now), old["appointment_id"]))
         new_id = f"APT-NEW-{shipment_id[-4:]}-{now}-{uuid4().hex[:8]}"
+        pin = f"{secrets.randbelow(10000):04d}"
         self.db.execute(
             "INSERT INTO appointments(appointment_id, shipment_id, slot_id, appointment_status, booking_source,"
-            " is_current, booked_at, confirmed_at, replaced_appointment_id, warehouse_confirmation_ref, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " is_current, booked_at, confirmed_at, replaced_appointment_id, warehouse_confirmation_ref, updated_at,"
+            " lifecycle_stage, checkin_code)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (new_id, shipment_id, slot_id, "CONFIRMED", source, 1, ts(now), ts(now),
-             old["appointment_id"] if old else None, warehouse_ref, ts(now)))
+             old["appointment_id"] if old else None, warehouse_ref, ts(now), "ASSIGNED", pin))
         return new_id
+
+    def appointment_details(self, appointment_id: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            """SELECT a.*, sl.dock_id, sl.slot_start_ts, sl.slot_end_ts, d.dock_code,
+                      s.driver_id, s.destination_facility_id
+               FROM appointments a
+               JOIN appointment_slots sl USING (slot_id)
+               JOIN docks d USING (dock_id)
+               JOIN shipments s USING (shipment_id)
+               WHERE a.appointment_id=?""",
+            (appointment_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def checkin(self, appointment_id: str, code: str, *, now: int) -> tuple[bool, int, str]:
+        """Driver verifies private 4-digit PIN at dock; blocks if bay still held by un-departed truck."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.appointment_details(appointment_id)
+            if row is None or not row["is_current"]:
+                self.db.execute("ROLLBACK")
+                return False, 404, "unknown or inactive appointment"
+            stage = row["lifecycle_stage"] or "ASSIGNED"
+            if stage != "ASSIGNED":
+                self.db.execute("ROLLBACK")
+                return False, 409, f"cannot check in from stage {stage}"
+            expected_pin = row["checkin_code"] or ""
+            if not expected_pin or not hmac.compare_digest(expected_pin, str(code or "").strip()):
+                self.db.execute("ROLLBACK")
+                return False, 403, "invalid check-in code"
+            early_min = int(self.rule("CHECKIN_EARLY_LIMIT_MIN", row["destination_facility_id"]) or 60)
+            start_min = to_minutes(row["slot_start_ts"])
+            early_note = ""
+            if now < start_min - early_min:
+                earlier = [c for c in self.check(row["shipment_id"], now, now=now) if c.feasible and c.start < start_min]
+                if earlier:
+                    c = earlier[0]
+                    self.db.execute("UPDATE appointment_slots SET slot_status='OPEN' WHERE slot_id=?", (row["slot_id"],))
+                    self.db.execute("UPDATE appointment_slots SET slot_status='BOOKED' WHERE slot_id=?", (c.slot_ids[0],))
+                    self.db.execute("UPDATE appointments SET slot_id=? WHERE appointment_id=?", (c.slot_ids[0], appointment_id))
+                    early_note = f"Arrived early — moved to Bay {c.dock} ({hhmm(c.start)}). "
+                else:
+                    early_note = f"Arrived early — queued in yard for Bay {row['dock_code']} ({hhmm(start_min)}). "
+            busy = self.db.execute(
+                """SELECT a.appointment_id, a.shipment_id FROM appointments a
+                   JOIN appointment_slots sl USING (slot_id)
+                   WHERE sl.dock_id=? AND a.is_current=1 AND a.appointment_id!=?
+                     AND COALESCE(a.lifecycle_stage,'ASSIGNED') IN ('CHECKED_IN','LOADING','READY_CHECKOUT')""",
+                (row["dock_id"], appointment_id),
+            ).fetchone()
+            if busy:
+                self.db.execute("ROLLBACK")
+                return False, 409, f"Bay {row['dock_code']} still occupied by {busy['shipment_id']}"
+            self.db.execute(
+                "UPDATE appointments SET lifecycle_stage='CHECKED_IN', checked_in_at=?, updated_at=? WHERE appointment_id=?",
+                (ts(now), ts(now), appointment_id),
+            )
+            self.db.execute(
+                "UPDATE shipments SET current_status='AT_GATE', updated_at=? WHERE shipment_id=?",
+                (ts(now), row["shipment_id"]),
+            )
+            self.db.execute("COMMIT")
+            return True, 200, row["dock_code"]
+        except Exception:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+
+    def start_loading(self, appointment_id: str, *, now: int) -> tuple[bool, int, str]:
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.appointment_details(appointment_id)
+            if row is None or not row["is_current"]:
+                self.db.execute("ROLLBACK")
+                return False, 404, "unknown or inactive appointment"
+            stage = row["lifecycle_stage"] or "ASSIGNED"
+            if stage != "CHECKED_IN":
+                self.db.execute("ROLLBACK")
+                return False, 409, f"driver must check in before loading (stage={stage})"
+            self.db.execute(
+                "UPDATE appointments SET lifecycle_stage='LOADING', appointment_status='IN_PROGRESS',"
+                " loading_started_at=?, updated_at=? WHERE appointment_id=?",
+                (ts(now), ts(now), appointment_id),
+            )
+            self.db.execute(
+                "UPDATE shipments SET current_status='IN_DOCK', updated_at=? WHERE shipment_id=?",
+                (ts(now), row["shipment_id"]),
+            )
+            self.db.execute("COMMIT")
+            return True, 200, row["dock_code"]
+        except Exception:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+
+    def release_bay(self, appointment_id: str, *, now: int) -> tuple[bool, int, str]:
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.appointment_details(appointment_id)
+            if row is None or not row["is_current"]:
+                self.db.execute("ROLLBACK")
+                return False, 404, "unknown or inactive appointment"
+            stage = row["lifecycle_stage"] or "ASSIGNED"
+            if stage != "LOADING":
+                self.db.execute("ROLLBACK")
+                return False, 409, f"cannot release bay from stage {stage}"
+            self.db.execute(
+                "UPDATE appointments SET lifecycle_stage='READY_CHECKOUT', released_at=?, updated_at=?"
+                " WHERE appointment_id=?",
+                (ts(now), ts(now), appointment_id),
+            )
+            self.db.execute("COMMIT")
+            return True, 200, row["dock_code"]
+        except Exception:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+
+    def checkout(self, appointment_id: str, *, now: int, force: bool = False) -> tuple[bool, int, str]:
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.appointment_details(appointment_id)
+            if row is None or not row["is_current"]:
+                self.db.execute("ROLLBACK")
+                return False, 404, "unknown or inactive appointment"
+            stage = row["lifecycle_stage"] or "ASSIGNED"
+            allowed = {"READY_CHECKOUT", "CHECKED_IN", "LOADING", "ASSIGNED"} if force else {"READY_CHECKOUT"}
+            if stage not in allowed:
+                self.db.execute("ROLLBACK")
+                return False, 409, f"warehouse must release bay before checkout (stage={stage})"
+            self.db.execute(
+                "UPDATE appointments SET lifecycle_stage='DEPARTED', appointment_status='COMPLETED',"
+                " is_current=0, departed_at=?, updated_at=? WHERE appointment_id=?",
+                (ts(now), ts(now), appointment_id),
+            )
+            self.db.execute(
+                "UPDATE shipments SET current_status='COMPLETED', updated_at=? WHERE shipment_id=?",
+                (ts(now), row["shipment_id"]),
+            )
+            self.release_confirmed_holds(row["shipment_id"], row["slot_id"])
+            self.db.execute("COMMIT")
+            return True, 200, row["dock_code"]
+        except Exception:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+
+    def mark_no_show(self, appointment_id: str, *, now: int) -> tuple[bool, int, str]:
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.appointment_details(appointment_id)
+            if row is None or not row["is_current"]:
+                self.db.execute("ROLLBACK")
+                return False, 404, "unknown or inactive appointment"
+            stage = row["lifecycle_stage"] or "ASSIGNED"
+            if stage != "ASSIGNED":
+                self.db.execute("ROLLBACK")
+                return False, 409, f"cannot mark no-show from stage {stage}"
+            self.db.execute(
+                "UPDATE appointments SET lifecycle_stage='NO_SHOW', appointment_status='NO_SHOW',"
+                " is_current=0, cancelled_at=?, cancellation_reason='Marked no-show by shift manager',"
+                " updated_at=? WHERE appointment_id=?",
+                (ts(now), ts(now), appointment_id),
+            )
+            self.release_confirmed_holds(row["shipment_id"], row["slot_id"])
+            self.db.execute("COMMIT")
+            return True, 200, row["dock_code"]
+        except Exception:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     def assign_exception(self, shipment_id: str, slot_id: str, eta: int, *, now: int, warehouse_ref: str,
                          not_before: int | None = None, finish_by: int | None = None) -> tuple[bool, str]:
@@ -465,11 +652,11 @@ class SlotEngine:
             "foreign_key_errors": len(q("PRAGMA foreign_key_check").fetchall()),
         }
 
-    def board(self, now: int) -> dict[str, list[str]]:
+    def board(self, now: int, facility_id: str = FACILITY) -> dict[str, list[str]]:
         """slot_id -> [state, shipment] for the dock board in the HTML report."""
         out = {}
         overruns = self.overrun_claims()
-        for slot in self.slots():
+        for slot in self.slots(facility_id):
             start, end = to_minutes(slot["slot_start_ts"]), to_minutes(slot["slot_end_ts"])
             blocked = slot["slot_status"] != "OPEN" or any(
                 ev["event_type"] in HARD_EVENTS and to_minutes(ev["event_start_ts"]) < end

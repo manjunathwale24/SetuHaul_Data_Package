@@ -207,6 +207,26 @@
     }
     .signoff-label { font-size: 10px; color: var(--muted); flex-shrink: 0; }
     .signoff-ts { font-size: 10px; color: var(--muted); margin-top: 4px; }
+    .dock-mock {
+      margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line);
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .dock-mock-row { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+    .dock-mock-row select, .dock-mock-row input {
+      padding: 4px 7px; border-radius: 6px; border: 1px solid var(--line);
+      background: #0e141f; color: var(--text); font-size: 10px;
+    }
+    .dock-mock-row select { max-width: 118px; }
+    .dock-mock-row input.tm { width: 58px; }
+    .dock-mock-row input.rsn { flex: 1; min-width: 90px; }
+    .dock-events { font-size: 10px; color: var(--amber); margin-bottom: 6px; display: flex; flex-wrap: wrap; gap: 4px; }
+    .dock-ev-tag { padding: 2px 6px; border-radius: 5px; background: #451a0366; border: 1px solid #d9770666; }
+    #btn-wipe {
+      padding: 5px 11px; border-radius: 7px; border: 1px solid #dc2626;
+      background: #450a0a; color: var(--red); font-size: 11px; font-weight: 700;
+      cursor: pointer; white-space: nowrap;
+    }
+    #btn-wipe:hover { background: #7f1d1d; }
 
     /* scrollbar */
     ::-webkit-scrollbar { width: 5px; }
@@ -233,6 +253,7 @@
     <label for="tester-name">Tester</label>
     <input id="tester-name" type="text" placeholder="Your name">
   </div>
+  <button id="btn-wipe" title="Clear all bookings, holds, outages, escalations, and test logs">🧹 Wipe Test Data</button>
   <button id="btn-export">⬇ Export Report</button>
 </div>
 
@@ -392,9 +413,10 @@ async function checkHealth() {
    CLOCK
    ====================================================== */
 function updateClock() {
-  const d = new Date();
-  dockTime = `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
-  document.getElementById('clock').textContent = `🕐 ${dockTime}`;
+  dockTime = new Date().toLocaleTimeString('en-GB', {
+    hour12: false, hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata'
+  });
+  document.getElementById('clock').textContent = `🕐 ${dockTime} IST`;
 }
 
 /* ======================================================
@@ -794,6 +816,9 @@ function renderDocks(docksInput) {
   if (!docksInitialized) {
     body.innerHTML = '';
     DOCKS.forEach(dockCode => {
+      const defStart = dockNow();
+      const [sh, sm] = defStart.split(':').map(Number);
+      const defEnd = fmtMin(Math.min((sh || 12) * 60 + (sm || 0) + 60, 23 * 60 + 59));
       const card = document.createElement('div');
       card.className = 'dock-card';
       card.innerHTML = `
@@ -801,6 +826,7 @@ function renderDocks(docksInput) {
           <span class="dock-name">Bay ${dockCode}</span>
           <span class="dock-status status-free" id="dock-st-${dockCode}">FREE</span>
         </div>
+        <div class="dock-events" id="dock-ev-${dockCode}" style="display:none"></div>
         <ul class="checklist" id="cl-${dockCode}">
           ${CHECKLIST_ITEMS.map((item, i) => {
             const checked = localStorage.getItem(getChecklistKey(dockCode, i)) === '1';
@@ -819,6 +845,23 @@ function renderDocks(docksInput) {
         <div class="signoff-ts" id="so-ts-${dockCode}">
           ${localStorage.getItem(getSignoffKey(dockCode) + '_ts') ? '✓ Signed off at ' + localStorage.getItem(getSignoffKey(dockCode) + '_ts') : ''}
         </div>
+        <div class="dock-mock">
+          <div class="dock-mock-row">
+            <select id="mk-act-${dockCode}">
+              <option value="outage">Mock Outage</option>
+              <option value="maintenance">Mock Maintenance</option>
+              <option value="book">Mock Booking</option>
+              <option value="open">Open / Clear Bay</option>
+            </select>
+            <input class="tm" id="mk-start-${dockCode}" type="text" value="${defStart}" placeholder="Start">
+            <input class="tm" id="mk-end-${dockCode}" type="text" value="${defEnd}" placeholder="End">
+          </div>
+          <div class="dock-mock-row">
+            <input class="rsn" id="mk-note-${dockCode}" type="text" placeholder="Reason or Shipment ID (e.g. SHP1017)">
+            <button class="btn" onclick="applyDockMock('${dockCode}')">Apply</button>
+            <button class="btn" onclick="clearDock('${dockCode}')">Open</button>
+          </div>
+        </div>
       `;
       body.appendChild(card);
     });
@@ -831,13 +874,74 @@ function renderDocks(docksInput) {
   }
 
   DOCKS.forEach(dockCode => {
+    const dockObj = dockByCode[dockCode];
     const badge = document.getElementById(`dock-st-${dockCode}`);
-    if (!badge) return;
-    const summary = summarizeDock(dockByCode[dockCode]);
-    badge.className = `dock-status ${dockStatusClass(summary.state)}`;
-    badge.textContent = `${summary.state}${summary.shipment ? ' · ' + summary.shipment : ''}`;
+    if (badge) {
+      const summary = summarizeDock(dockObj);
+      badge.className = `dock-status ${dockStatusClass(summary.state)}`;
+      badge.textContent = `${summary.state}${summary.shipment ? ' · ' + summary.shipment : ''}`;
+    }
+    const evBox = document.getElementById(`dock-ev-${dockCode}`);
+    if (evBox) {
+      const evs = dockObj?.events || [];
+      if (!evs.length) {
+        evBox.style.display = 'none';
+        evBox.innerHTML = '';
+      } else {
+        evBox.style.display = 'flex';
+        evBox.innerHTML = evs.map(e =>
+          `<span class="dock-ev-tag">${e.type} ${e.start}–${e.end || '?'} (${e.reason})</span>`
+        ).join('');
+      }
+    }
   });
 }
+
+async function applyDockMock(dockCode) {
+  const actor = document.getElementById('tester-name').value.trim() || 'UAT-Tester';
+  const action = document.getElementById(`mk-act-${dockCode}`).value;
+  const start = document.getElementById(`mk-start-${dockCode}`).value.trim() || dockNow();
+  const end = document.getElementById(`mk-end-${dockCode}`).value.trim();
+  const note = document.getElementById(`mk-note-${dockCode}`).value.trim();
+  const body = { now: dockNow(), action, actor, start };
+  if (action === 'book') {
+    body.shipment_id = /^SHP\d{4}$/i.test(note) ? note.toUpperCase() : (DRIVERS[selectedDriver]?.shipment || 'SHP1017');
+  } else if (action !== 'open') {
+    if (end) body.end = end;
+    if (note) body.reason = note;
+  }
+  const r = await apiFetch('POST', `/docks/${encodeURIComponent(dockCode)}/state`, body);
+  if (!r.ok) appendLog('err', `dock ${dockCode} update failed: ${JSON.stringify(r.data)}`);
+  await refreshActivity();
+}
+
+async function clearDock(dockCode) {
+  const actor = document.getElementById('tester-name').value.trim() || 'UAT-Tester';
+  const r = await apiFetch('POST', `/docks/${encodeURIComponent(dockCode)}/state`, { now: dockNow(), action: 'open', actor });
+  if (!r.ok) appendLog('err', `dock ${dockCode} clear failed: ${JSON.stringify(r.data)}`);
+  await refreshActivity();
+}
+
+document.getElementById('btn-wipe').addEventListener('click', async () => {
+  if (!confirm('Wipe all test bookings, holds, outages, escalations, and chats from backend & main page?')) return;
+  const r = await apiFetch('POST', '/uat/wipe', { now: dockNow() });
+  if (r.ok) {
+    Object.keys(DRIVERS).forEach(d => {
+      chatHistory[d] = [];
+      pendingChats[d] = [];
+      localErrors[d] = [];
+    });
+    Object.keys(holdActions).forEach(k => delete holdActions[k]);
+    DOCKS.forEach(dock => {
+      CHECKLIST_ITEMS.forEach((_, i) => localStorage.removeItem(getChecklistKey(dock, i)));
+      localStorage.removeItem(getSignoffKey(dock) + '_name');
+      localStorage.removeItem(getSignoffKey(dock) + '_ts');
+    });
+    docksInitialized = false;
+    lastChatSig = '';
+    await refreshActivity();
+  }
+});
 
 function signoffDock(dockCode) {
   const nameEl = document.getElementById(`so-name-${dockCode}`);

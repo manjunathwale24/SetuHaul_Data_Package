@@ -157,7 +157,7 @@ jobs:
           curl -fsS https://setuhaul-ui.vercel.app/dashboard
           curl -fsS https://setuhaul-ui.vercel.app/deployment
           curl -fsS https://setuhaul-ui.vercel.app/observability
-          curl -fsS https://setuhaul-ui.vercel.app/simulation
+          curl -fsS https://setuhaul-ui.vercel.app/uat
 
       - name: Verify EKS deployment rollout
         run: |

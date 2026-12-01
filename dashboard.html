@@ -428,7 +428,8 @@
         <div class="top-actions">
           <span class="sim-chip"><i class="pulse-dot"></i> LIVE OPERATIONS</span>
            <a class="deployment-link" href="/deployment">Deployment control ↗</a>
-          <span class="clock-chip"><span>◷</span><span id="clock">12:45 IST</span></span>
+           <button class="icon-button" id="wipe-data" type="button" style="border-color:#7f1d1d;color:#ff7583;font-size:10px;font-weight:700;" title="Clear bookings, holds, outages, and test logs">🧹 Wipe Test Data</button>
+          <span class="clock-chip"><span>◷</span><span id="clock">--:-- IST</span></span>
           <button class="icon-button" id="refresh" type="button" aria-label="Refresh dashboard" title="Refresh">↻</button>
         </div>
       </header>
@@ -518,9 +519,10 @@
           <span id="test-status" class="agent-status">idle</span>
         </div>
         <div class="agent-time">
-          Simulation time <span id="agent-clock">10:30</span>
+          Dock time <span id="agent-clock">--:--</span>
           <select id="agent-time-select">
-            <option>09:30</option><option>10:30</option><option selected>12:45</option><option>14:00</option>
+            <option value="live" selected>Live (IST)</option>
+            <option>09:30</option><option>10:30</option><option>12:45</option><option>14:00</option>
             <option>16:30</option><option>18:30</option><option>20:00</option>
           </select>
         </div>
@@ -826,13 +828,7 @@
             scheduleBoardRefresh();
           } else if (ev.type === "board_updated") {
             scheduleBoardRefresh();
-          } else if (ev.type === "sandbox_log") {
-            showToast("Sandbox: " + ev.message_text);
-          } else if (ev.type === "sandbox_finished") {
-            showToast("Marathon finished: " + ev.decision.reason);
-            scheduleBoardRefresh();
-          } else if (ev.type === "sandbox_error") {
-            showToast("Sandbox error: " + ev.decision.reason);
+            if (ev.wiped) showToast("Board wiped — all slots open");
           }
         } catch (e) {
           showToast("SSE message parsing error: " + e.message);
@@ -851,87 +847,6 @@
     }
 
     connectSSE();
-
-    // ==================== ANIMATED TIMELAPSE ====================
-    // 24 hours in ~10 minutes — whole board alive, counters ticking, docks moving
-    let tlState = {
-      running: false,
-      speed: 1,           // 1 = real-time, higher = faster
-      simTime: null,      // current simulated minutes
-      wallStart: null,    // wall clock when timelapse started
-      animFrame: null,
-      lastTick: 0,
-    };
-
-    const TL_SECONDS_PER_SIM_MIN = 0.4; // 1 sim minute per 0.4 wall seconds = 2.5x speed
-    const SIM_START_MIN = 360;   // 06:00
-    const SIM_END_MIN = 1260;    // 21:00
-    const TOTAL_SIM_MIN = SIM_END_MIN - SIM_START_MIN; // 900 minutes (15 hours)
-    const TOTAL_WALL_SECONDS = TOTAL_SIM_MIN * TL_SECONDS_PER_SIM_MIN; // ~360s = 6 min
-
-    function formatSimTime(minutes) {
-      const h = Math.floor(minutes / 60);
-      const m = minutes % 60;
-      return `${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}`;
-    }
-
-    function startTimelapse() {
-      if (tlState.running) return;
-      tlState.running = true;
-      tlState.wallStart = performance.now();
-      tlState.simTime = SIM_START_MIN;
-      tlState.lastTick = tlState.wallStart;
-      $("#sse-status").textContent = "TIMELAPSE · 24h in 10 min";
-      $("#sse-status").className = "sse-status connected";
-      $("#sse-dot").className = "sse-dot live";
-      $("#marathon-badge").textContent = "TIMELAPSE ACTIVE";
-      $("#marathon-badge").className = "marathon-banner active";
-      showToast("Timelapse started — 24 hours in ~10 minutes");
-      requestAnimationFrame(tlTick);
-    }
-
-    function stopTimelapse() {
-      tlState.running = false;
-      if (tlState.animFrame) cancelAnimationFrame(tlState.animFrame);
-      tlState.animFrame = null;
-      $("#sse-status").textContent = "SSE live · marathon streaming";
-      $("#marathon-badge").textContent = "MARATHON ACTIVE";
-      showToast("Timelapse stopped");
-    }
-
-    function tlTick(now) {
-      if (!tlState.running) return;
-
-      const elapsedWall = (now - tlState.wallStart) / 1000; // seconds
-      const simMinutesPassed = elapsedWall / TL_SECONDS_PER_SIM_MIN;
-      tlState.simTime = SIM_START_MIN + simMinutesPassed;
-
-      if (tlState.simTime >= SIM_END_MIN) {
-        tlState.simTime = SIM_END_MIN;
-        stopTimelapse();
-        showToast("Timelapse complete — 24 hours simulated");
-        // refresh once at end
-        refreshDashboard();
-        return;
-      }
-
-      // Emit a board refresh on every sim minute boundary
-      const simMinute = Math.floor(tlState.simTime);
-      if (simMinute > tlState.lastTick) {
-        tlState.lastTick = simMinute;
-        const hhmm = formatSimTime(tlState.simTime);
-        $("#clock").textContent = hhmm + " IST";
-        $("#agent-clock").textContent = hhmm;
-        $("#time-select").value = hhmm;
-
-        // Fetch board at this sim time (refreshes docks, stats, manifest)
-        fetchBoardAtTime(hhmm).then(() => {
-          // after board update, tick agent decisions from SSE backlog
-        });
-      }
-
-      tlState.animFrame = requestAnimationFrame(tlTick);
-    }
 
     async function fetchBoardAtTime(hhmm) {
       try {
@@ -1056,11 +971,18 @@
     updateRealtimeClock();
     setInterval(updateRealtimeClock, 1000);
 
-    let liveSimMin = 765; // starts at 12:45
+    function getISTMinutes() {
+      const parts = new Date().toLocaleTimeString("en-GB", {
+        hour12: false, hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata"
+      }).split(":");
+      return Number(parts[0]) * 60 + Number(parts[1]);
+    }
+
+    let liveSimMin = getISTMinutes();
     let liveSimRunning = true;
 
     function currentDockHHMM() {
-      return toTime(liveSimMin);
+      return toTime(liveSimRunning ? getISTMinutes() : liveSimMin);
     }
 
     function syncDockTimeUI() {
@@ -1070,6 +992,7 @@
     }
 
     async function refresh() {
+      if (liveSimRunning) liveSimMin = getISTMinutes();
       const hhmm = currentDockHHMM();
       syncDockTimeUI();
       await fetchBoardAtTime(hhmm);
@@ -1083,26 +1006,57 @@
     }
 
     setInterval(() => {
-      if (!liveSimRunning) return;
-      liveSimMin = liveSimMin >= 1320 ? 480 : liveSimMin + 1;
+      if (liveSimRunning) liveSimMin = getISTMinutes();
       syncDockTimeUI();
       fetchBoardAtTime(currentDockHHMM());
-    }, 3000);
+    }, 5000);
 
     $("#dock-time-toggle")?.addEventListener("click", () => {
       liveSimRunning = !liveSimRunning;
+      if (liveSimRunning) liveSimMin = getISTMinutes();
       const btn = $("#dock-time-toggle");
       if (btn) {
-        btn.textContent = liveSimRunning ? "⏸ Pause" : "▶ Resume";
+        btn.textContent = liveSimRunning ? "⏸ Pause" : "▶ Live";
         btn.setAttribute("aria-pressed", String(liveSimRunning));
         btn.style.color = liveSimRunning ? "#c6f36a" : "#fbbf24";
+      }
+      refresh();
+    });
+
+    $("#wipe-data")?.addEventListener("click", async () => {
+      if (!confirm("Wipe all test bookings, holds, outages, escalations, and chat logs? All dock slots will open.")) return;
+      try {
+        const r = await fetch("/uat/wipe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ now: currentDockHHMM() }),
+        });
+        if (r.ok) {
+          $("#agent-transcript").innerHTML = '<div class="empty-feed">Board wiped cleanly. All bays open.</div>';
+          await refresh();
+          showToast("All test data wiped — all slots open");
+        }
+      } catch (e) {
+        showToast("Wipe failed: " + e.message);
       }
     });
 
     $("#refresh")?.addEventListener("click", () => { refresh(); showToast("Refreshed"); });
     $("#feed-refresh")?.addEventListener("click", () => { refresh(); showToast("Activity refreshed"); });
     $("#time-select")?.addEventListener("change", () => {
-      liveSimMin = parseHHMM($("#time-select")?.value || "12:45");
+      liveSimRunning = false;
+      liveSimMin = parseHHMM($("#time-select")?.value || currentDockHHMM());
+      refresh();
+    });
+    $("#agent-time-select")?.addEventListener("change", (e) => {
+      const v = e.target.value;
+      if (v === "live") {
+        liveSimRunning = true;
+        liveSimMin = getISTMinutes();
+      } else {
+        liveSimRunning = false;
+        liveSimMin = parseHHMM(v);
+      }
       refresh();
     });
     $("#shipment-search")?.addEventListener("input", () => renderManifest(cachedShipments));

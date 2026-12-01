@@ -6,7 +6,7 @@
     { "src": "brief_simulation.html", "use": "@vercel/static" },
     { "src": "observability.html", "use": "@vercel/static" },
     { "src": "observability.js", "use": "@vercel/static" },
-    { "src": "simulation.html", "use": "@vercel/static" },
+    { "src": "uat.html", "use": "@vercel/static" },
     { "src": "devops-dashboard.html", "use": "@vercel/static" }
   ],
   "routes": [
@@ -14,7 +14,7 @@
     { "src": "/deployment", "dest": "/deployment_dashboard.html" },
     { "src": "/dashboard", "dest": "/dashboard.html" },
     { "src": "/observability", "dest": "/observability.html" },
-    { "src": "/simulation", "dest": "/simulation.html" },
+    { "src": "/uat", "dest": "/uat.html" },
     { "src": "/devops-dashboard", "dest": "/devops-dashboard.html" },
     { "src": "/observability.js", "dest": "/observability.js" },
     { "src": "/observability.js", "dest": "/observability.js" },
@@ -61,6 +61,18 @@
     {
       "src": "/messages(.*)",
       "dest": "http://ae13542555c274d28bb23bf42f7390b0-1259872480.ap-southeast-2.elb.amazonaws.com/messages$1"
+    },
+    {
+      "src": "/docks/(.*)",
+      "dest": "http://ae13542555c274d28bb23bf42f7390b0-1259872480.ap-southeast-2.elb.amazonaws.com/docks/$1"
+    },
+    {
+      "src": "/escalations/(.*)",
+      "dest": "http://ae13542555c274d28bb23bf42f7390b0-1259872480.ap-southeast-2.elb.amazonaws.com/escalations/$1"
+    },
+    {
+      "src": "/uat/wipe(.*)",
+      "dest": "http://ae13542555c274d28bb23bf42f7390b0-1259872480.ap-southeast-2.elb.amazonaws.com/uat/wipe$1"
     },
     {
       "src": "/self-healing/(.*)",
