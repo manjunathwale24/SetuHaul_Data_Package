@@ -15,13 +15,15 @@ import sys
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+PROTO_DIR = ROOT / "legacy" / "prototypes"
+for _p in (ROOT, PROTO_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
+from ai.nvidia_nim_agents import AgentRole  # noqa: E402
+from ai.safety_and_hallucination_guards import extract_grounded_facts  # noqa: E402
 import agent_evals  # noqa: E402
-from guards import extract_facts  # noqa: E402
-from nvidia_agents import AgentRole  # noqa: E402
-from scripts.prototype_decision1 import (  # noqa: E402
+from scripts.test_gemini_decision1_prototype import (  # noqa: E402
     MODEL_ID,
     _load_gemini_env,
     call_decisions_api,
@@ -29,7 +31,7 @@ from scripts.prototype_decision1 import (  # noqa: E402
 
 
 def _grounded_evidence(scenario: dict[str, Any]) -> list[str]:
-    facts = extract_facts(json.dumps(scenario))
+    facts = extract_grounded_facts(json.dumps(scenario))
     items = sorted(facts.ids)[:6] + sorted(facts.times)[:4]
     return items
 

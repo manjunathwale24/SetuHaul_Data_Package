@@ -31,7 +31,7 @@ MessageHandler = Callable[[dict[str, Any]], dict[str, Any]]
 DriverCheck = Callable[[str], bool]
 
 
-def build_message_graph(
+def build_message_routing_graph(
     normal_handler: MessageHandler,
     emergency_handler: MessageHandler,
     is_driver: DriverCheck,

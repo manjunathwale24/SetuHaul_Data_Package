@@ -1,6 +1,6 @@
 """SetuHaul observability: AWS CloudWatch EMF metrics, JSON access logs, and Langfuse SDK v5."""
 
-from observability.telemetry import (
+from observability.langfuse_and_cloudwatch import (
     emit_emf,
     flush_langfuse,
     get_langchain_callbacks,

@@ -30,7 +30,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from guards import extract_facts, guard_answer  # noqa: E402
+from ai.safety_and_hallucination_guards import (
+    enforce_agent_guardrails,
+    extract_grounded_facts,
+)
 
 DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 MODEL_ID = "gemini-decision-1"
@@ -204,7 +207,7 @@ def call_decisions_api(
 
 def extract_grounded_fields(text: str, scenario: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """Deterministic extraction of clock times, shipment IDs, and docks present in input."""
-    facts = extract_facts(json.dumps(scenario))
+    facts = extract_grounded_facts(json.dumps(scenario))
     tm = _TIME_RE.search(text)
     claimed_eta = f"{int(tm.group(1)):02d}:{tm.group(2)}" if tm else None
     sm = _SHIPMENT_RE.search(text)
@@ -275,7 +278,7 @@ def to_setuhaul_triage(
             f"P(safety)={p_safety:.2f}, urgency={urgency_ans.get('score')}"
         ),
     }
-    guarded, violations = guard_answer(candidate, None, scenario)
+    guarded, violations = enforce_agent_guardrails(candidate, None, scenario)
     return {
         "decision": guarded,
         "violations": violations,

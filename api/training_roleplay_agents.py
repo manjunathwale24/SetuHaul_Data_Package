@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 
-AGENTS = {
+TRAINING_ROLEPLAY_PROFILES = {
     "driver_01": {
         "role": "driver",
         "name": "Ravi · Driver 06",
@@ -50,16 +50,16 @@ _SAFETY = re.compile(
 )
 
 
-def respond(agent_id: str, message: str) -> dict[str, Any]:
+def generate_training_reply(agent_id: str, message: str) -> dict[str, Any]:
     """Return one deterministic training turn; never reads or changes operational records."""
     agent_id = _ROLE_DEFAULTS.get(agent_id, agent_id)
-    if agent_id not in AGENTS:
+    if agent_id not in TRAINING_ROLEPLAY_PROFILES:
         raise ValueError(f"unknown training agent: {agent_id}")
     text = message.strip()
     if not text:
         raise ValueError("message is required")
 
-    profile = AGENTS[agent_id]
+    profile = TRAINING_ROLEPLAY_PROFILES[agent_id]
     role = profile["role"]
     if _SAFETY.search(text) or agent_id == "driver_04":
         response = (

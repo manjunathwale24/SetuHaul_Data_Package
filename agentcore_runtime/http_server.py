@@ -14,35 +14,35 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from ai.hybrid_model_router import classify_with_gemini_decision1, generate_dispatcher_reply, load_runtime_secrets  # noqa: E402
+from ai.nvidia_nim_agents import classify_with_nvidia_agent  # noqa: E402
+from api.yard_operations_service import YardOperationsService  # noqa: E402
 from db.adapter import resolve_database_target  # noqa: E402
-from decision_agent import ask_decision1_agent, generate_human_reply, load_secret_env  # noqa: E402
-from nvidia_agents import ask_agent  # noqa: E402
-from observability.telemetry import flush_langfuse  # noqa: E402
-from service import Service  # noqa: E402
+from observability.langfuse_and_cloudwatch import flush_langfuse  # noqa: E402
 
 
-def build_agentcore_service() -> Service:
+def build_agentcore_service() -> YardOperationsService:
     os.environ.setdefault("SETUHAUL_STRUCTURED_LOGS", "true")
     os.environ.setdefault("USE_BEDROCK", "true")
-    load_secret_env()
-    agent = ask_decision1_agent if os.environ.get("GEMINI_API_KEY") else (
-        ask_agent if os.environ.get("NVIDIA_API_KEY") else None
+    load_runtime_secrets()
+    agent = classify_with_gemini_decision1 if os.environ.get("GEMINI_API_KEY") else (
+        classify_with_nvidia_agent if os.environ.get("NVIDIA_API_KEY") else None
     )
-    return Service(resolve_database_target(), agent=agent)
+    return YardOperationsService(resolve_database_target(), agent=agent)
 
 
-def process_invocation(service: Service, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+def process_invocation(service: YardOperationsService, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     """Handle AgentCore Runtime /invocations requests."""
     mode = str(body.get("mode") or "message").lower()
     if mode == "message":
-        return service.post_message(body)
+        return service.handle_chat_message(body)
     if mode == "proactive_ping":
         return service.proactive_ping(body)
     if mode == "reason":
         prompt = str(body.get("prompt") or "").strip()
         if not prompt:
             return 400, {"error": "prompt is required"}
-        reply = generate_human_reply(
+        reply = generate_dispatcher_reply(
             "You are SetuHaul's Operations Assistant. Be concise and factual.",
             prompt,
             max_tokens=512,
@@ -51,7 +51,7 @@ def process_invocation(service: Service, body: dict[str, Any]) -> tuple[int, dic
     return 400, {"error": f"unsupported mode '{mode}'"}
 
 
-def make_agentcore_handler(service: Service) -> type[BaseHTTPRequestHandler]:
+def make_agentcore_handler(service: YardOperationsService) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
             if self.path.split("?")[0] == "/ping":

@@ -1,13 +1,13 @@
 """Conversational driver-exception service with dock-slot hold, confirm and release.
 
-A stdlib JSON API around one SlotEngine. The clock is simulated: every request carries
+A stdlib JSON API around one DockSlotEngine. The clock is simulated: every request carries
 "now" as HH:MM on the 4 Aug 2026 snapshot day. Messages only ever produce options,
 clarification questions or escalations; slot state changes only through the explicit
 /holds and /appointments endpoints, each re-checked by the deterministic engine and
 written to service_audit_log.
 
 Usage:
-    python3 service.py --port 8080 [--db path] [--live]
+    python3 -m api.yard_operations_service --port 8080 [--db path] [--live]
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -27,13 +28,32 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from ai.hybrid_model_router import (
+    classify_with_gemini_decision1,
+    generate_dispatcher_reply,
+    load_runtime_secrets,
+)
+from ai.message_routing_graph import build_message_routing_graph
+from ai.nvidia_nim_agents import (
+    AgentRole,
+    NVIDIAClientError,
+    classify_with_nvidia_agent,
+    load_nvidia_api_env,
+)
+from ai.safety_and_hallucination_guards import (
+    enforce_agent_guardrails,
+    parse_clock_to_minutes,
+)
+from api.training_roleplay_agents import (
+    TRAINING_ROLEPLAY_PROFILES,
+    generate_training_reply,
+)
 from db.adapter import DB_OPERATIONAL_ERRORS, is_postgres_dsn, resolve_database_target
-from decision_agent import ask_decision1_agent, generate_human_reply, load_secret_env
-from conversation_graph import build_message_graph
-from brief_scenarios import HANDOFF_FIELDS, _normalize_clock, revise_eta, shipment_card
-from guards import guard_answer, to_minutes
-from nvidia_agents import AgentRole, NVIDIAClientError, ask_agent, load_nvidia_env
-from observability.telemetry import (
+from observability.langfuse_and_cloudwatch import (
     emit_emf,
     flush_langfuse,
     get_langchain_callbacks,
@@ -42,11 +62,20 @@ from observability.telemetry import (
     score_current_trace,
     trace_context,
 )
-from slot_engine import HOLD_TTL_MIN, HOLDS_SCHEMA, SlotCheck, SlotEngine, hhmm, ts
-from training_agents import AGENTS as TRAINING_AGENTS, respond as training_agent_respond
-
-# Self-healing agent routes (mounted under /self-healing/*)
-from self_healing_api import SELF_HEALING_ROUTES  # noqa: E402
+from scheduling.dock_slot_engine import (
+    HOLD_TTL_MIN,
+    HOLDS_SCHEMA,
+    DockSlotEngine,
+    SlotFeasibilityResult,
+    format_minutes_as_hhmm,
+    format_minutes_as_iso,
+)
+from scheduling.eta_and_shipment_helpers import (
+    HANDOFF_FIELDS,
+    build_shipment_card,
+    normalize_clock_minutes,
+    revise_eta_from_message,
+)
 
 
 AgentFn = Callable[[AgentRole, dict[str, Any]], dict[str, Any]]
@@ -113,7 +142,7 @@ def _agent_event(
 ) -> dict[str, Any]:
     return {
         "type": "agent_decision",
-        "time": sim_time or hhmm(0),
+        "time": sim_time or format_minutes_as_hhmm(0),
         "sender": sender,
         "agent": agent,
         "role": agent,
@@ -197,10 +226,10 @@ class ApiError(Exception):
 
 
 def _clock(h: str, m: str | None, ampm: str | None) -> int | None:
-    return _normalize_clock(int(h), int(m or 0), ampm)
+    return normalize_clock_minutes(int(h), int(m or 0), ampm)
 
 
-def parse_constraints(text: str) -> tuple[int | None, int | None, str]:
+def extract_time_window_constraints(text: str) -> tuple[int | None, int | None, str]:
     """(not_before, finish_by, text without those phrases) so revise_eta only sees the arrival time."""
     not_before = finish_by = None
     if m := _FINISH_BY.search(text):
@@ -216,18 +245,18 @@ def parse_constraints(text: str) -> tuple[int | None, int | None, str]:
     return not_before, finish_by, text
 
 
-def parse_now(value: Any) -> int:
+def parse_simulation_clock(value: Any) -> int:
     if not isinstance(value, str) or not re.fullmatch(r"\d{1,2}:\d{2}", value):
         raise ApiError(400, "now must be HH:MM")
-    minutes = to_minutes(value)
+    minutes = parse_clock_to_minutes(value)
     if not 0 <= minutes < 24 * 60:
         raise ApiError(400, "now must be HH:MM")
     return minutes
 
 
-def _option(i: int, c: SlotCheck, eta: int) -> dict[str, Any]:
+def format_slot_option(i: int, c: SlotFeasibilityResult, eta: int) -> dict[str, Any]:
     return {"option": i + 1, "slot_id": c.slot_ids[0], "slot_ids": c.slot_ids, "dock": c.dock,
-            "start": hhmm(c.start), "unload_ends": hhmm(c.end), "minutes_after_eta": c.start - eta}
+            "start": format_minutes_as_hhmm(c.start), "unload_ends": format_minutes_as_hhmm(c.end), "minutes_after_eta": c.start - eta}
 
 
 class DeterministicAgent:
@@ -258,7 +287,7 @@ class DeterministicAgent:
                 "extracted": {"report_type": "ETA_UPDATE", "shipment_id": extracted.get("shipment_id"),
                               "claimed_eta": claimed, "dock_code": extracted.get("dock_code"),
                               "confirms_claim": None},
-                "evidence": [f"{hhmm(scenario.get('now', 0))} driver message", str(scenario.get("message", {}).get("text", ""))[:80]],
+                "evidence": [f"{format_minutes_as_hhmm(scenario.get('now', 0))} driver message", str(scenario.get("message", {}).get("text", ""))[:80]],
                 "question": None if action == "PROPOSE" else "Which shipment and what time will you reach the gate?",
                 "reason": reason,
             }
@@ -292,10 +321,10 @@ class DeterministicAgent:
         }
 
 
-class Service:
+class YardOperationsService:
     def __init__(self, db_path: str = ":memory:", *, agent: AgentFn | None = None):
         self.db_path = db_path
-        self.engine = SlotEngine(db_path, seed=not self._is_seeded(db_path))
+        self.engine = DockSlotEngine(db_path, seed=not self._is_seeded(db_path))
         self.db = self.engine.db
         self.db.executescript(HOLDS_SCHEMA + SERVICE_SCHEMA)
         self.db.execute(
@@ -322,7 +351,7 @@ class Service:
         self.agent = agent
         self._det_agent = DeterministicAgent()
         self.lock = threading.RLock()
-        self.message_graph = build_message_graph(
+        self.message_graph = build_message_routing_graph(
             self._process_message,
             lambda body: self._process_message(body, force_emergency=True),
             self._is_driver,
@@ -350,21 +379,21 @@ class Service:
     def audit(self, now: int, actor: str, action: str, payload: dict[str, Any]) -> None:
         self.db.execute(
             "INSERT INTO service_audit_log(sim_ts, recorded_at, actor, action, payload) VALUES (?,?,?,?,?)",
-            (ts(now), datetime.now(timezone.utc).isoformat(timespec="seconds"), actor, action,
+            (format_minutes_as_iso(now), datetime.now(timezone.utc).isoformat(timespec="seconds"), actor, action,
              json.dumps(payload, sort_keys=True)))
 
-    def tick(self, now: int) -> None:
-        expired = self.engine.expire_holds(now)
+    def expire_stale_holds(self, now: int) -> None:
+        expired = self.engine.expire_stale_holds(now)
         if expired:
             self.audit(now, "SYSTEM", "HOLDS_EXPIRED", {"rows": expired})
 
-    def shipment(self, sid: str) -> dict[str, Any]:
+    def get_shipment(self, sid: str) -> dict[str, Any]:
         try:
-            return self.engine.shipment(sid)
+            return self.engine.get_shipment(sid)
         except KeyError:
             raise ApiError(404, f"unknown shipment {sid}") from None
 
-    def latest_eta(self, sid: str) -> dict[str, Any]:
+    def get_latest_eta(self, sid: str) -> dict[str, Any]:
         row = self.db.execute(
             "SELECT * FROM service_etas WHERE shipment_id=? ORDER BY eta_id DESC LIMIT 1",
             (sid,)).fetchone()
@@ -372,28 +401,28 @@ class Service:
             return {"eta": row["eta_min"], "planning_eta": row["planning_eta_min"], "confidence": row["confidence"],
                     "not_before": row["not_before"], "finish_by": row["finish_by"], "source": row["source"]}
         row = self.db.execute("SELECT * FROM v_latest_eta WHERE shipment_id=?", (sid,)).fetchone()
-        eta = to_minutes(row["effective_eta_ts"])
+        eta = parse_clock_to_minutes(row["effective_eta_ts"])
         return {"eta": eta, "planning_eta": eta, "confidence": row["eta_confidence"], "not_before": None,
                 "finish_by": None, "source": row["eta_source"]}
 
-    def latest_eta_id(self, sid: str) -> int:
+    def get_latest_eta_id(self, sid: str) -> int:
         row = self.db.execute("SELECT MAX(eta_id) AS eta_id FROM service_etas WHERE shipment_id=?", (sid,)).fetchone()
         return row["eta_id"] or 0
 
-    def options(self, sid: str, eta: int, now: int, *, not_before: int | None = None,
-                finish_by: int | None = None) -> tuple[list[SlotCheck], list[dict[str, Any]]]:
-        checks = self.engine.check(sid, eta, now=now, not_before=not_before, finish_by=finish_by)
+    def find_feasible_options(self, sid: str, eta: int, now: int, *, not_before: int | None = None,
+                finish_by: int | None = None) -> tuple[list[SlotFeasibilityResult], list[dict[str, Any]]]:
+        checks = self.engine.evaluate_slot_feasibility(sid, eta, now=now, not_before=not_before, finish_by=finish_by)
         feasible = [c for c in checks if c.feasible][:MAX_OPTIONS]
-        return checks, [_option(i, c, eta) for i, c in enumerate(feasible)]
+        return checks, [format_slot_option(i, c, eta) for i, c in enumerate(feasible)]
 
-    def escalation(self, sid: str, eta: dict[str, Any], checks: list[SlotCheck], now: int,
+    def create_or_update_escalation(self, sid: str, eta: dict[str, Any], checks: list[SlotFeasibilityResult], now: int,
                    reason: str) -> dict[str, Any]:
-        shp = self.shipment(sid)
+        shp = self.get_shipment(sid)
         later = [c for c in checks if c.start >= eta["planning_eta"]] or checks
-        same_type = {d["dock_code"] for d in self.engine.docks() if d["dock_type"] == shp["required_dock_type"]}
+        same_type = {d["dock_code"] for d in self.engine.list_docks() if d["dock_type"] == shp["required_dock_type"]}
         relevant = [c for c in later if c.dock in same_type] or later
         blocking = list(dict.fromkeys(r for c in relevant for r in c.reasons))[:8]
-        actions = [f"Approve exception for {c.dock} {hhmm(c.start)} (only blocked by {c.reasons[0].split()[0]})"
+        actions = [f"Approve exception for {c.dock} {format_minutes_as_hhmm(c.start)} (only blocked by {c.reasons[0].split()[0]})"
                    for c in relevant if len(c.reasons) == 1 and c.reasons[0].startswith("RULE005")][:1]
         actions += ["Hold the truck safely until the next open compatible slot (coordinator decides)",
                     "Divert to another facility only with customer approval",
@@ -404,17 +433,17 @@ class Service:
             " LIMIT 1", (shp["destination_facility_id"],)).fetchone()
         deadline = max(now + 15, min(now + 30, eta["planning_eta"] - 30))
         record = {
-            "case_id": f"ESC-{sid}-{hhmm(now).replace(':', '')}", "shipment_id": sid,
+            "case_id": f"ESC-{sid}-{format_minutes_as_hhmm(now).replace(':', '')}", "shipment_id": sid,
             "driver_id": shp["driver_id"], "facility_id": shp["destination_facility_id"], "reason": reason,
-            "constraints": {"eta": hhmm(eta["eta"]), "planning_eta": hhmm(eta["planning_eta"]),
+            "constraints": {"eta": format_minutes_as_hhmm(eta["eta"]), "planning_eta": format_minutes_as_hhmm(eta["planning_eta"]),
                             "eta_confidence": eta["confidence"], "weight_kg": shp["load_weight_kg"],
                             "required_dock_type": shp["required_dock_type"],
                             "temperature_control": bool(shp["temperature_control_required"]),
                             "unload_min": shp["expected_unload_min"],
-                            "not_before": hhmm(eta["not_before"]) if eta.get("not_before") is not None else None,
-                            "finish_by": hhmm(eta["finish_by"]) if eta.get("finish_by") is not None else None},
+                            "not_before": format_minutes_as_hhmm(eta["not_before"]) if eta.get("not_before") is not None else None,
+                            "finish_by": format_minutes_as_hhmm(eta["finish_by"]) if eta.get("finish_by") is not None else None},
             "options_checked": len(checks), "blocking_rules": blocking, "recommended_actions": actions,
-            "deadline": hhmm(deadline),
+            "deadline": format_minutes_as_hhmm(deadline),
             "owner": f"{contact['contact_name']} ({contact['contact_role']})" if contact else "Shift coordinator",
             "channel": f"PHONE {contact['phone']}" if contact else "Coordinator queue",
             "delivery_status": "QUEUED",
@@ -422,7 +451,7 @@ class Service:
         record["missing_fields"] = [f for f in HANDOFF_FIELDS if record.get(f) in (None, "", [])]
         return record
 
-    def triage(self, payload: dict[str, Any], deterministic: dict[str, Any], *, driver: bool) -> dict[str, Any]:
+    def run_triage_with_guardrails(self, payload: dict[str, Any], deterministic: dict[str, Any], *, driver: bool) -> dict[str, Any]:
         """Advisory triage. The live agent only annotates; deterministic rules decide the outcome."""
         with observe_step(
             "triage-message",
@@ -441,7 +470,7 @@ class Service:
                 input_data=raw,
                 metadata={"driver": driver},
             ) as guard_obs:
-                guarded, violations = guard_answer(raw, None, payload)
+                guarded, violations = enforce_agent_guardrails(raw, None, payload)
                 if driver and guarded.get("verification") == "VERIFIED":
                     violations.append("driver report cannot be VERIFIED without independent confirmation")
                     guarded["verification"] = "UNVERIFIED"
@@ -475,7 +504,7 @@ class Service:
                 input_data=raw,
                 metadata={"role": role.value},
             ) as guard_obs:
-                guarded, violations = guard_answer(raw, None, scenario)
+                guarded, violations = enforce_agent_guardrails(raw, None, scenario)
                 if guard_obs is not None:
                     guard_obs.update(output={"passed": not violations, "violations": violations})
             out = {"role": role.value, "source": source, "decision": guarded,
@@ -512,7 +541,7 @@ class Service:
             "Never use internal system codes like REQUESTED, OPTIONS, ESCALATED, or CLARIFY."
         )
         try:
-            text = generate_human_reply(
+            text = generate_dispatcher_reply(
                 system,
                 json.dumps({"driver_message": driver_text, "facts": facts}),
                 temperature=0.2,
@@ -548,7 +577,7 @@ class Service:
         )
         self.db.execute(
             "INSERT INTO service_chat_log(driver_id, who, msg_time, text, meta) VALUES (?,?,?,?,?)",
-            (driver_id, who, hhmm(now), text, meta),
+            (driver_id, who, format_minutes_as_hhmm(now), text, meta),
         )
 
     def _slot_label(self, slot_id: str) -> str:
@@ -559,7 +588,7 @@ class Service:
         return f"Bay {row['dock_code']} at {row['slot_start_ts'][11:16]}" if row else slot_id
 
     # ----- messages -------------------------------------------------------
-    def post_message(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def handle_chat_message(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         for key in ("external_id", "sender", "text"):
             if not isinstance(body.get(key), str) or not body[key].strip():
                 raise ApiError(400, f"{key} is required")
@@ -598,13 +627,13 @@ class Service:
                     self._auto_confirm = False
 
     def _process_message(self, body: dict[str, Any], *, force_emergency: bool = False) -> dict[str, Any]:
-        now = parse_now(body.get("now"))
+        now = parse_simulation_clock(body.get("now"))
         ext, sender, text = body["external_id"], body["sender"].strip(), body["text"].strip()
         thread_id = body.get("thread_id")
         prior = self.db.execute("SELECT response FROM service_messages WHERE external_id=?", (ext,)).fetchone()
         if prior:
             return {**json.loads(prior["response"]), "duplicate": True}
-        self.tick(now)
+        self.expire_stale_holds(now)
         is_driver = self._is_driver(sender)
         contact = self.db.execute("SELECT * FROM facility_contacts WHERE contact_id=?", (sender,)).fetchone()
         if not is_driver and contact is None and not sender.startswith("FAC-"):
@@ -637,10 +666,10 @@ class Service:
     def _activate_shipment(self, sid: str, now: int) -> None:
         self.db.execute(
             "UPDATE shipments SET current_status='IN_TRANSIT', updated_at=? WHERE shipment_id=? AND current_status='PLANNED'",
-            (ts(now), sid),
+            (format_minutes_as_iso(now), sid),
         )
 
-    def _link(self, sender: str, thread_id: str | None, text: str,
+    def _resolve_shipment_for_message(self, sender: str, thread_id: str | None, text: str,
               state: dict[str, Any]) -> tuple[str | None, str, list[dict[str, Any]]]:
         cands = [dict(r) for r in self.db.execute(
             f"SELECT shipment_id, order_reference, current_status FROM shipments WHERE driver_id=? AND current_status"
@@ -677,10 +706,10 @@ class Service:
     def _driver_message(self, now: int, ext: str, sender: str, thread_id: str | None, text: str,
                         state: dict[str, Any], *, emergency: bool = False) -> dict[str, Any]:
         thread_key = thread_id or f"DIRECT-{sender}"
-        sid, linked_by, cands = self._link(sender, thread_id, text, state)
-        message = {"thread_id": thread_key, "sender": sender, "text": text, "sent_at": hhmm(now),
+        sid, linked_by, cands = self._resolve_shipment_for_message(sender, thread_id, text, state)
+        message = {"thread_id": thread_key, "sender": sender, "text": text, "sent_at": format_minutes_as_hhmm(now),
                    "external_id": ext}
-        nb, fb, eta_text = parse_constraints(text)
+        nb, fb, eta_text = extract_time_window_constraints(text)
         not_before = nb if nb is not None else state.get("not_before")
         finish_by = fb if fb is not None else state.get("finish_by")
         pending = " ".join(filter(None, [state.get("pending_text"), text]))
@@ -689,7 +718,7 @@ class Service:
             return self._safety_escalation(now, sender, thread_key, sid, text, cands, linked_by)
 
         if sid is None:
-            cards = [shipment_card(self.engine, c["shipment_id"]) for c in cands]
+            cards = [build_shipment_card(self.engine, c["shipment_id"]) for c in cands]
             if cands:
                 listing = " or ".join(
                     f"{c['order_reference']}" + (f" (slot {c['current_appointment']['start']})"
@@ -698,7 +727,7 @@ class Service:
                 ask = "DRIVER"
             else:
                 question, ask = "No active shipment is linked to you; a coordinator will contact you.", "COORDINATOR"
-            triage = self.triage({"message": message, "candidate_shipments": cards, "independent_confirmation": []},
+            triage = self.run_triage_with_guardrails({"message": message, "candidate_shipments": cards, "independent_confirmation": []},
                                  self._answer("CLARIFY", ask, "UNVERIFIED", question, "shipment not identified"),
                                  driver=True)
             self._save_thread(thread_key, sender, now, awaiting="shipment", pending_text=pending,
@@ -716,7 +745,7 @@ class Service:
                     (sid,),
                 ).fetchone()
                 if apt_row and apt_row["lifecycle_stage"] == "ASSIGNED":
-                    ok, _, msg = self.engine.checkin(apt_row["appointment_id"], pin_match.group(1), now=now)
+                    ok, _, msg = self.engine.checkin_appointment(apt_row["appointment_id"], pin_match.group(1), now=now)
                     if ok:
                         EVENT_BUS.publish({"type": "board_updated", "appointment_id": apt_row["appointment_id"], "stage": "CHECKED_IN"})
                         return {"status": "CHECKED_IN", "stage": "CHECKED_IN", "shipment_id": sid,
@@ -728,12 +757,12 @@ class Service:
         if selected is not None:
             return selected
 
-        prev = self.latest_eta(sid)
+        prev = self.get_latest_eta(sid)
         history = [(prev["eta"], prev["confidence"])]
-        revised = revise_eta(eta_text, now, history)
+        revised = revise_eta_from_message(eta_text, now, history)
         if revised["planning_eta"] is None and state.get("pending_text"):
-            revised = revise_eta(parse_constraints(state["pending_text"])[2], now, history)
-        card = shipment_card(self.engine, sid)
+            revised = revise_eta_from_message(extract_time_window_constraints(state["pending_text"])[2], now, history)
+        card = build_shipment_card(self.engine, sid)
         if revised["planning_eta"] is None and re.search(
             r"\b(?:arrived\s+early|at\s+(?:the\s+)?gate|gate\s+pe|reached\s+gate|i\s+am\s+here|already\s+here)\b",
             text, re.I,
@@ -748,7 +777,7 @@ class Service:
                 reply = "Understood — thanks for letting us know. Should I cancel your slot or move you to a later time? Reply with a new ETA or 'cancel'."
             else:
                 reply = "Got it, thanks for the heads-up. Roughly what time do you expect to reach the gate, and do you have a time you must leave by?"
-            triage = self.triage({"message": message, "linked": card, "independent_confirmation": []},
+            triage = self.run_triage_with_guardrails({"message": message, "linked": card, "independent_confirmation": []},
                                  self._answer("CLARIFY", "DRIVER", "UNVERIFIED", reply, revised["rule"]),
                                  driver=True)
             self._save_thread(thread_key, sender, now, shipment_id=sid, awaiting="eta", pending_text=None,
@@ -758,9 +787,9 @@ class Service:
                     "escalation": None, "triage": triage}
 
         if finish_by is not None and finish_by <= revised["planning_eta"]:
-            question = (f"Your leave-by time ({hhmm(finish_by)}) is before your arrival ETA "
-                        f"({hhmm(revised['planning_eta'])}). What time will you arrive, and by when must you leave?")
-            triage = self.triage({"message": message, "linked": card, "independent_confirmation": []},
+            question = (f"Your leave-by time ({format_minutes_as_hhmm(finish_by)}) is before your arrival ETA "
+                        f"({format_minutes_as_hhmm(revised['planning_eta'])}). What time will you arrive, and by when must you leave?")
+            triage = self.run_triage_with_guardrails({"message": message, "linked": card, "independent_confirmation": []},
                                  self._answer("CLARIFY", "DRIVER", "UNVERIFIED", question, "finish_by before eta"),
                                  driver=True)
             self._save_thread(thread_key, sender, now, shipment_id=sid, awaiting="eta")
@@ -777,9 +806,9 @@ class Service:
                                                 "not_before": not_before, "finish_by": finish_by})
         self._save_thread(thread_key, sender, now, shipment_id=sid, not_before=not_before, finish_by=finish_by)
         eta = {**revised, "not_before": not_before, "finish_by": finish_by}
-        payload = {"message": message, "linked": {**card, "planning_eta": hhmm(revised["planning_eta"])},
+        payload = {"message": message, "linked": {**card, "planning_eta": format_minutes_as_hhmm(revised["planning_eta"])},
                    "eta_rule": revised["rule"], "independent_confirmation": []}
-        result = self._plan(now, sid, eta, linked_by, payload, actor=sender, persist=True)
+        result = self._plan_slot_options_and_hold(now, sid, eta, linked_by, payload, actor=sender, persist=True)
         result["eta"] = revised
         return result
 
@@ -787,11 +816,11 @@ class Service:
                            candidates: list[dict[str, Any]], linked_by: str) -> dict[str, Any]:
         record: dict[str, Any]
         if sid:
-            eta = self.latest_eta(sid)
-            checks = self.engine.check(
+            eta = self.get_latest_eta(sid)
+            checks = self.engine.evaluate_slot_feasibility(
                 sid, eta["planning_eta"], now=now, not_before=eta.get("not_before"),
                 finish_by=eta.get("finish_by"))
-            record = self.escalation(sid, eta, checks, now, f"Potential driver safety emergency: {text[:160]}")
+            record = self.create_or_update_escalation(sid, eta, checks, now, f"Potential driver safety emergency: {text[:160]}")
             self.db.execute("INSERT OR REPLACE INTO service_escalations VALUES (?,?,?,?)",
                             (record["case_id"], sid, now, json.dumps(record)))
             self.audit(now, sender, "SAFETY_ESCALATED",
@@ -810,10 +839,10 @@ class Service:
         self._save_thread(thread_key, sender, now, shipment_id=sid)
         reply = ("Safety concern recorded for escalation. Move to a safe location if you can and contact local "
                  "emergency services and SetuHaul dispatch immediately. Do not proceed to the dock.")
-        payload = {"message": {"sender": sender, "text": text, "sent_at": hhmm(now)},
-                   "linked": shipment_card(self.engine, sid) if sid else None,
+        payload = {"message": {"sender": sender, "text": text, "sent_at": format_minutes_as_hhmm(now)},
+                   "linked": build_shipment_card(self.engine, sid) if sid else None,
                    "independent_confirmation": []}
-        triage = self.triage(
+        triage = self.run_triage_with_guardrails(
             payload, self._answer("ESCALATE", "COORDINATOR", "UNVERIFIED", None, "driver safety emergency"),
             driver=True)
         return {"status": "ESCALATED", "shipment_id": sid, "linked_by": linked_by, "options": [],
@@ -826,7 +855,7 @@ class Service:
         if not offered:
             return None
         options = json.loads(offered)
-        if revise_eta(parse_constraints(text)[2], now, [])["planning_eta"] is not None:
+        if revise_eta_from_message(extract_time_window_constraints(text)[2], now, [])["planning_eta"] is not None:
             return None
 
         if re.search(r"\b(?:cancel|nahi|chhod|never\s*mind|skip|drop\s*it|no\s+thanks)\b", text, re.I):
@@ -872,19 +901,19 @@ class Service:
             return {"status": "CLARIFY", "shipment_id": sid, "options": options, "question": question,
                     "reply": question, "ask_whom": "DRIVER", "escalation": None}
 
-        eta = self.latest_eta(sid)
+        eta = self.get_latest_eta(sid)
         if not_before is not None:
             eta["not_before"] = not_before
         if finish_by is not None:
             eta["finish_by"] = finish_by
-        checks, fresh_options = self.options(
+        checks, fresh_options = self.find_feasible_options(
             sid, eta["planning_eta"], now, not_before=eta.get("not_before"), finish_by=eta.get("finish_by"))
         slot_id = options[choice - 1]["slot_id"]
         current = next((check for check in checks if check.slot_ids[0] == slot_id and check.feasible), None)
         if current is None:
-            refreshed = self._plan(
+            refreshed = self._plan_slot_options_and_hold(
                 now, sid, eta, "previously offered option", {"message": {"thread_id": thread_key,
-                "sender": sender, "text": text}, "linked": shipment_card(self.engine, sid),
+                "sender": sender, "text": text}, "linked": build_shipment_card(self.engine, sid),
                 "independent_confirmation": []}, actor=sender, persist=True)
             refreshed["reply"] = "That option is no longer available. " + refreshed["reply"]
             return refreshed
@@ -892,17 +921,17 @@ class Service:
         with observe_step(
             "hold-dock-slot",
             as_type="tool",
-            input_data={"shipment_id": sid, "slot_ids": current.slot_ids, "eta": hhmm(eta["planning_eta"])},
+            input_data={"shipment_id": sid, "slot_ids": current.slot_ids, "eta": format_minutes_as_hhmm(eta["planning_eta"])},
         ) as hold_obs:
-            ok, group = self.engine.hold(
+            ok, group = self.engine.create_slot_hold(
                 sid, current, eta["planning_eta"], now=now,
                 not_before=eta.get("not_before"), finish_by=eta.get("finish_by"))
             if hold_obs is not None:
                 hold_obs.update(output={"ok": ok, "group_or_reason": group})
         if not ok:
-            refreshed = self._plan(
+            refreshed = self._plan_slot_options_and_hold(
                 now, sid, eta, "previously offered option", {"message": {"thread_id": thread_key,
-                "sender": sender, "text": text}, "linked": shipment_card(self.engine, sid),
+                "sender": sender, "text": text}, "linked": build_shipment_card(self.engine, sid),
                 "independent_confirmation": []}, actor=sender, persist=True)
             refreshed["reply"] = "Someone just grabbed that bay! " + refreshed["reply"]
             return refreshed
@@ -911,10 +940,10 @@ class Service:
             "INSERT INTO service_holds(group_key, shipment_id, eta_min, created_min, not_before, finish_by, eta_id)"
             " VALUES (?,?,?,?,?,?,?)",
             (group, sid, eta["planning_eta"], now, eta.get("not_before"), eta.get("finish_by"),
-             self.latest_eta_id(sid)))
+             self.get_latest_eta_id(sid)))
         self.audit(now, sender, "HOLD_CREATED",
                    {"group": group, "shipment_id": sid, "slot_ids": current.slot_ids, "source": "driver option"})
-        status, detail = self.engine.request(sid, group, now=now, request_key=f"driver-message:{ext}")
+        status, detail = self.engine.request_slot_hold_confirmation(sid, group, now=now, request_key=f"driver-message:{ext}")
         if status != "REQUESTED":
             raise ApiError(409, f"could not request selected option: {detail}", status=status)
         self.audit(now, sender, "HOLD_REQUESTED",
@@ -922,7 +951,7 @@ class Service:
         self._save_thread(thread_key, sender, now, shipment_id=sid, not_before=eta.get("not_before"),
                           finish_by=eta.get("finish_by"))
         if getattr(self, "_auto_confirm", False):
-            c_ok, c_detail = self.engine.confirm(
+            c_ok, c_detail = self.engine.confirm_slot_hold(
                 sid, group, eta["planning_eta"], now=now, warehouse_ref=f"auto-confirm:{ext}"
             )
             if not c_ok:
@@ -933,40 +962,40 @@ class Service:
             ).fetchone()
             apt_id = apt["appointment_id"] if apt else None
             pin = apt["checkin_code"] if apt else None
-            reply = f"Confirmed! Bay {current.dock} at {hhmm(current.start)} is assigned to you. Check-in PIN: {pin}."
+            reply = f"Confirmed! Bay {current.dock} at {format_minutes_as_hhmm(current.start)} is assigned to you. Check-in PIN: {pin}."
             return {"status": "CONFIRMED", "stage": "ASSIGNED", "shipment_id": sid,
                     "appointment_id": apt_id, "checkin_code": pin, "dock": current.dock,
-                    "slot_ids": current.slot_ids, "start": hhmm(current.start), "reply": reply,
+                    "slot_ids": current.slot_ids, "start": format_minutes_as_hhmm(current.start), "reply": reply,
                     "options": [], "escalation": None}
         reply = self._humanize_reply(
             text,
             {"status": "REQUESTED", "shipment_id": sid, "held_bay": current.dock,
-             "start": hhmm(current.start), "unload_ends": hhmm(current.end),
+             "start": format_minutes_as_hhmm(current.start), "unload_ends": format_minutes_as_hhmm(current.end),
              "note": "Held for warehouse approval; not confirmed until warehouse accepts."},
-            f"Got it — I've held Bay {current.dock} at {hhmm(current.start)} for you and sent it to the "
+            f"Got it — I've held Bay {current.dock} at {format_minutes_as_hhmm(current.start)} for you and sent it to the "
             "warehouse for approval. Hang tight, it's not confirmed until they accept.",
         )
         return {"status": "REQUESTED", "shipment_id": sid, "group": group, "slot_ids": current.slot_ids,
-                "dock": current.dock, "start": hhmm(current.start), "unload_ends": hhmm(current.end),
+                "dock": current.dock, "start": format_minutes_as_hhmm(current.start), "unload_ends": format_minutes_as_hhmm(current.end),
                 "options": fresh_options, "question": None, "reply": reply, "escalation": None}
 
-    def _plan(self, now: int, sid: str, eta: dict[str, Any], linked_by: str, payload: dict[str, Any], *,
+    def _plan_slot_options_and_hold(self, now: int, sid: str, eta: dict[str, Any], linked_by: str, payload: dict[str, Any], *,
               actor: str, persist: bool) -> dict[str, Any]:
         with observe_step(
             "check-feasible-slots",
             as_type="tool",
-            input_data={"shipment_id": sid, "planning_eta": hhmm(eta["planning_eta"]), "now": hhmm(now)},
+            input_data={"shipment_id": sid, "planning_eta": format_minutes_as_hhmm(eta["planning_eta"]), "now": format_minutes_as_hhmm(now)},
         ) as check_obs:
-            checks, opts = self.options(sid, eta["planning_eta"], now, not_before=eta.get("not_before"),
+            checks, opts = self.find_feasible_options(sid, eta["planning_eta"], now, not_before=eta.get("not_before"),
                                         finish_by=eta.get("finish_by"))
             if check_obs is not None:
                 check_obs.update(output={"feasible_count": len(opts), "slot_ids": [o["slot_id"] for o in opts]})
         feasible_ids = [o["slot_id"] for o in opts]
-        shp = self.engine.shipment(sid)
+        shp = self.engine.get_shipment(sid)
 
         dispatch_scenario = {
-            "now": hhmm(now),
-            "reason": f"driver-declared ETA {hhmm(eta['planning_eta'])}",
+            "now": format_minutes_as_hhmm(now),
+            "reason": f"driver-declared ETA {format_minutes_as_hhmm(eta['planning_eta'])}",
             "shipment": {"id": sid, "priority": shp.get("priority_code"),
                          "required_dock_type": shp.get("required_dock_type"),
                          "load_weight_kg": shp.get("load_weight_kg"),
@@ -985,12 +1014,12 @@ class Service:
             source=dispatch_decision["source"], shipment_id=sid, status="DISPATCH",
             reply=None, violations=dispatch_decision["violations"],
             message_text=(payload.get("message") or {}).get("text"), thread=None,
-            sim_time=hhmm(now)))
+            sim_time=format_minutes_as_hhmm(now)))
 
         assessment_scenario = {
-            "now": hhmm(now),
+            "now": format_minutes_as_hhmm(now),
             "new_order": {"shipment_id": sid, "order_reference": shp.get("order_reference"),
-                          "priority": shp.get("priority_code"), "eta": hhmm(eta["planning_eta"])},
+                          "priority": shp.get("priority_code"), "eta": format_minutes_as_hhmm(eta["planning_eta"])},
             "load": {"weight_kg": shp.get("load_weight_kg"),
                      "required_dock_type": shp.get("required_dock_type"),
                      "temperature_control_required": bool(shp.get("temperature_control_required"))},
@@ -1007,7 +1036,7 @@ class Service:
             source=assessment_decision["source"], shipment_id=sid, status="ASSESSMENT",
             reply=None, violations=assessment_decision["violations"],
             message_text=(payload.get("message") or {}).get("text"), thread=None,
-            sim_time=hhmm(now)))
+            sim_time=format_minutes_as_hhmm(now)))
 
         if opts:
             driver_msg = str((payload.get("message") or {}).get("text") or "")
@@ -1028,7 +1057,7 @@ class Service:
                     message.get("thread_id", f"DIRECT-{actor}"), message.get("sender", actor), now,
                     shipment_id=sid, not_before=eta.get("not_before"), finish_by=eta.get("finish_by"),
                     offered_options=json.dumps(opts))
-            triage = self.triage(payload, self._answer("PROPOSE", "NONE", "UNVERIFIED", None,
+            triage = self.run_triage_with_guardrails(payload, self._answer("PROPOSE", "NONE", "UNVERIFIED", None,
                                                        "shipment and clock-time ETA known"), driver=True)
             triage_decision = {"role": "triage", "source": triage["source"], "decision": triage["answer"],
                                "violations": triage["violations"], "agent_error": triage["agent_error"]}
@@ -1037,13 +1066,13 @@ class Service:
                 source=triage_decision["source"], shipment_id=sid, status="OPTIONS",
                 reply=reply, violations=triage_decision["violations"],
                 message_text=(payload.get("message") or {}).get("text"), thread=None,
-                sim_time=hhmm(now)))
+                sim_time=format_minutes_as_hhmm(now)))
             agent_decisions = [triage_decision, dispatch_decision, assessment_decision]
             return {"status": "OPTIONS", "shipment_id": sid, "linked_by": linked_by, "options": opts,
                     "options_checked": len(checks), "question": None, "reply": reply, "escalation": None,
                     "triage": triage, "agent_decisions": agent_decisions}
-        record = self.escalation(sid, eta, checks, now,
-                                 f"No feasible slot for planning ETA {hhmm(eta['planning_eta'])}")
+        record = self.create_or_update_escalation(sid, eta, checks, now,
+                                 f"No feasible slot for planning ETA {format_minutes_as_hhmm(eta['planning_eta'])}")
         if persist:
             message = payload.get("message", {})
             self._save_thread(message.get("thread_id", f"DIRECT-{actor}"), message.get("sender", actor), now,
@@ -1052,10 +1081,10 @@ class Service:
                             (record["case_id"], sid, now, json.dumps(record)))
             self.audit(now, actor, "ESCALATED", {"case_id": record["case_id"], "shipment_id": sid,
                                                  "owner": record["owner"], "channel": record["channel"]})
-        reply = (f"I don't see an open bay around {hhmm(eta['planning_eta'])}, so I've flagged "
+        reply = (f"I don't see an open bay around {format_minutes_as_hhmm(eta['planning_eta'])}, so I've flagged "
                  f"{record['owner'].split(' (')[0]} to help sort this out. Please check in with dispatch "
                  f"before {record['deadline']} and hold off coming to the gate until they confirm.")
-        triage = self.triage(payload, self._answer("ESCALATE", "COORDINATOR", "UNVERIFIED", None,
+        triage = self.run_triage_with_guardrails(payload, self._answer("ESCALATE", "COORDINATOR", "UNVERIFIED", None,
                                                    "no feasible slot"), driver=True)
         triage_decision = {"role": "triage", "source": triage["source"], "decision": triage["answer"],
                            "violations": triage["violations"], "agent_error": triage["agent_error"]}
@@ -1064,7 +1093,7 @@ class Service:
             source=triage_decision["source"], shipment_id=sid, status="ESCALATED",
             reply=reply, violations=triage_decision["violations"],
             message_text=(payload.get("message") or {}).get("text"), thread=None,
-            sim_time=hhmm(now)))
+            sim_time=format_minutes_as_hhmm(now)))
         agent_decisions = [triage_decision, dispatch_decision, assessment_decision]
         return {"status": "ESCALATED", "shipment_id": sid, "linked_by": linked_by, "options": [],
                 "options_checked": len(checks), "question": None, "reply": reply, "escalation": record,
@@ -1078,9 +1107,9 @@ class Service:
             if r["shipment_id"] in text or r["order_reference"] in text]
         sid = ids[0] if len(ids) == 1 else None
         payload = {"message": {"source": "FACILITY", "id": ext, "sender": sender, "text": text},
-                   "linked": shipment_card(self.engine, sid) if sid else None,
+                   "linked": build_shipment_card(self.engine, sid) if sid else None,
                    "independent_confirmation": [f"facility message {ext}"]}
-        triage = self.triage(payload, self._answer(
+        triage = self.run_triage_with_guardrails(payload, self._answer(
             "NO_ACTION", "COORDINATOR" if sid else "NONE", "VERIFIED", None,
             "facility report recorded; coordinator applies any booking or dock change"), driver=False)
         return {"status": "ACKNOWLEDGED", "shipment_id": sid, "linked_by": "named in facility message" if sid else None,
@@ -1096,20 +1125,20 @@ class Service:
 
     # ----- options, holds and appointments --------------------------------
     def get_options(self, sid: str, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(query.get("now"))
+        now = parse_simulation_clock(query.get("now"))
         with self.lock:
-            self.shipment(sid)
-            self.tick(now)
-            eta = self.latest_eta(sid)
+            self.get_shipment(sid)
+            self.expire_stale_holds(now)
+            eta = self.get_latest_eta(sid)
             if query.get("eta"):
-                eta.update(eta=parse_now(query["eta"]), planning_eta=parse_now(query["eta"]), confidence="REQUESTED")
+                eta.update(eta=parse_simulation_clock(query["eta"]), planning_eta=parse_simulation_clock(query["eta"]), confidence="REQUESTED")
             for key in ("not_before", "finish_by"):
                 if query.get(key):
-                    eta[key] = parse_now(query[key])
-            payload = {"linked": shipment_card(self.engine, sid)}
-            result = self._plan(now, sid, eta, "shipment id", payload, actor="API", persist=False)
+                    eta[key] = parse_simulation_clock(query[key])
+            payload = {"linked": build_shipment_card(self.engine, sid)}
+            result = self._plan_slot_options_and_hold(now, sid, eta, "shipment id", payload, actor="API", persist=False)
             result.pop("triage")
-            result["planning_eta"] = hhmm(eta["planning_eta"])
+            result["planning_eta"] = format_minutes_as_hhmm(eta["planning_eta"])
             result["holds_created"] = 0
             return 200, result
 
@@ -1118,19 +1147,19 @@ class Service:
             "SELECT DISTINCT group_key FROM slot_holds WHERE shipment_id=? AND state='HELD'", (sid,))]
 
     def post_hold(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(body.get("now"))
+        now = parse_simulation_clock(body.get("now"))
         sid, slot_id = body.get("shipment_id"), body.get("slot_id")
         if not isinstance(sid, str) or not isinstance(slot_id, str):
             raise ApiError(400, "shipment_id and slot_id are required")
         actor = body.get("actor", "DRIVER")
         with self.lock:
-            self.shipment(sid)
-            self.tick(now)
-            eta = self.latest_eta(sid)
+            self.get_shipment(sid)
+            self.expire_stale_holds(now)
+            eta = self.get_latest_eta(sid)
             if body.get("eta"):
-                eta.update(planning_eta=parse_now(body["eta"]), not_before=None, finish_by=None)
+                eta.update(planning_eta=parse_simulation_clock(body["eta"]), not_before=None, finish_by=None)
             planning = eta["planning_eta"]
-            checks = self.engine.check(sid, planning, now=now, not_before=eta.get("not_before"),
+            checks = self.engine.evaluate_slot_feasibility(sid, planning, now=now, not_before=eta.get("not_before"),
                                        finish_by=eta.get("finish_by"))
             option = next((c for c in checks if c.slot_ids[0] == slot_id), None)
             reasons = option.reasons if option else [f"{slot_id} is not a slot start for {sid}"]
@@ -1138,7 +1167,7 @@ class Service:
                 self.audit(now, actor, "HOLD_REJECTED", {"shipment_id": sid, "slot_id": slot_id, "reasons": reasons})
                 raise ApiError(409, "slot not available", status="REJECTED", reasons=reasons)
             replaced = self._held_slots(sid)
-            ok, detail = self.engine.hold(
+            ok, detail = self.engine.create_slot_hold(
                 sid, option, planning, now=now, not_before=eta.get("not_before"), finish_by=eta.get("finish_by"))
             if not ok:
                 self.audit(now, actor, "HOLD_REJECTED", {"shipment_id": sid, "slot_id": slot_id, "reasons": [detail]})
@@ -1146,15 +1175,15 @@ class Service:
             self.db.execute(
                 "INSERT OR REPLACE INTO service_holds(group_key, shipment_id, eta_min, created_min,"
                 " not_before, finish_by, eta_id) VALUES (?,?,?,?,?,?,?)",
-                (detail, sid, planning, now, eta.get("not_before"), eta.get("finish_by"), self.latest_eta_id(sid)))
+                (detail, sid, planning, now, eta.get("not_before"), eta.get("finish_by"), self.get_latest_eta_id(sid)))
             self.audit(now, actor, "HOLD_CREATED", {"group": detail, "shipment_id": sid, "slot_ids": option.slot_ids,
-                                                    "expires": hhmm(now + HOLD_TTL_MIN), "replaced": replaced})
+                                                    "expires": format_minutes_as_hhmm(now + HOLD_TTL_MIN), "replaced": replaced})
             self._activate_shipment(sid, now)
             EVENT_BUS.publish({"type": "board_updated", "shipment_id": sid, "group": detail})
             return 200, {"status": "HELD", "group": detail, "shipment_id": sid, "slot_ids": option.slot_ids,
-                         "dock": option.dock, "start": hhmm(option.start), "unload_ends": hhmm(option.end),
-                         "expires_at": hhmm(now + HOLD_TTL_MIN), "released_previous_holds": replaced,
-                         "reply": f"I'm holding {option.dock} {hhmm(option.start)} for {HOLD_TTL_MIN} minutes. "
+                         "dock": option.dock, "start": format_minutes_as_hhmm(option.start), "unload_ends": format_minutes_as_hhmm(option.end),
+                         "expires_at": format_minutes_as_hhmm(now + HOLD_TTL_MIN), "released_previous_holds": replaced,
+                         "reply": f"I'm holding {option.dock} {format_minutes_as_hhmm(option.start)} for {HOLD_TTL_MIN} minutes. "
                                   "It is not confirmed until the warehouse accepts."}
 
     def _group(self, group: str) -> list[sqlite3.Row]:
@@ -1164,14 +1193,14 @@ class Service:
         return rows
 
     def request_hold(self, group: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(body.get("now"))
+        now = parse_simulation_clock(body.get("now"))
         key = body.get("request_key")
         if not isinstance(key, str) or not key:
             raise ApiError(400, "request_key is required")
         with self.lock:
-            self.tick(now)
+            self.expire_stale_holds(now)
             sid = self._group(group)[0]["shipment_id"]
-            status, detail = self.engine.request(sid, group, now=now, request_key=key)
+            status, detail = self.engine.request_slot_hold_confirmation(sid, group, now=now, request_key=key)
             if status == "DUPLICATE":
                 return 200, {"status": status, "group": group, "detail": detail}
             if status == "KEY_REUSED":
@@ -1186,13 +1215,13 @@ class Service:
                          "reply": "Requested from the warehouse; not confirmed until they accept."}
 
     def confirm_hold(self, group: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(body.get("now"))
+        now = parse_simulation_clock(body.get("now"))
         ref = body.get("warehouse_ref")
         if not isinstance(ref, str) or not ref:
             raise ApiError(400, "warehouse_ref is required")
         actor = body.get("actor", "FACILITY")
         with self.lock:
-            self.tick(now)
+            self.expire_stale_holds(now)
             rows = self._group(group)
             sid, first = rows[0]["shipment_id"], rows[0]["slot_id"]
             if all(r["state"] == "CONFIRMED" for r in rows):
@@ -1205,7 +1234,7 @@ class Service:
                 "SELECT planning_eta_min, not_before, finish_by FROM service_etas"
                 " WHERE shipment_id=? AND eta_id>? ORDER BY eta_id DESC LIMIT 1",
                 (sid, meta["eta_id"] if meta else 0)).fetchone()
-            current_eta = self.latest_eta(sid)
+            current_eta = self.get_latest_eta(sid)
             if latest:
                 eta = latest["planning_eta_min"]
                 not_before, finish_by = latest["not_before"], latest["finish_by"]
@@ -1217,9 +1246,9 @@ class Service:
                 not_before, finish_by = current_eta.get("not_before"), current_eta.get("finish_by")
             old = self.db.execute("SELECT appointment_id, slot_id FROM appointments WHERE shipment_id=? AND is_current=1",
                                   (sid,)).fetchone()
-            ok, detail = self.engine.confirm(
+            ok, detail = self.engine.confirm_slot_hold(
                 sid, group, eta, now=now, warehouse_ref=ref, not_before=not_before, finish_by=finish_by)
-            driver_id = self.shipment(sid).get("driver_id")
+            driver_id = self.get_shipment(sid).get("driver_id")
             slot_desc = self._slot_label(first)
             if not ok:
                 self.audit(now, actor, "CONFIRM_REJECTED", {"group": group, "shipment_id": sid, "reason": detail})
@@ -1245,17 +1274,17 @@ class Service:
                          "reply": f"Confirmed, warehouse ref {ref}."}
 
     def release_hold(self, group: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(body.get("now"))
+        now = parse_simulation_clock(body.get("now"))
         actor = body.get("actor", "DRIVER")
         with self.lock:
-            self.tick(now)
+            self.expire_stale_holds(now)
             rows = self._group(group)
             sid, first = rows[0]["shipment_id"], rows[0]["slot_id"]
-            changed = self.engine.release_hold(group, now)
+            changed = self.engine.release_hold_group(group, now)
             if changed:
                 self.audit(now, actor, "HOLD_RELEASED",
                            {"group": group, "shipment_id": sid, "rows": changed})
-                driver_id = self.shipment(sid).get("driver_id")
+                driver_id = self.get_shipment(sid).get("driver_id")
                 slot_desc = self._slot_label(first)
                 if actor == "DRIVER":
                     msg = f"Hold released for {slot_desc} ({sid}). Tell me your new ETA whenever ready."
@@ -1270,16 +1299,16 @@ class Service:
             return 200, {"status": "ALREADY_RELEASED", "group": group, "state": state}
 
     def release_appointment(self, apt_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(body.get("now"))
+        now = parse_simulation_clock(body.get("now"))
         reason = body.get("reason")
         if not isinstance(reason, str) or not reason:
             raise ApiError(400, "reason is required")
         with self.lock:
-            self.tick(now)
+            self.expire_stale_holds(now)
             row = self.db.execute("SELECT * FROM appointments WHERE appointment_id=?", (apt_id,)).fetchone()
             if row is None:
                 raise ApiError(404, f"unknown appointment {apt_id}")
-            if not self.engine.release_appointment(apt_id, now=now, reason=reason):
+            if not self.engine.cancel_appointment(apt_id, now=now, reason=reason):
                 return 200, {"status": "ALREADY_RELEASED", "appointment_id": apt_id,
                              "appointment_status": row["appointment_status"]}
             freed = self.engine.release_confirmed_holds(row["shipment_id"], row["slot_id"])
@@ -1290,38 +1319,38 @@ class Service:
             return 200, {"status": "RELEASED", "appointment_id": apt_id, "slot_id": row["slot_id"]}
 
     def resolve_escalation(self, case_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(body.get("now"))
+        now = parse_simulation_clock(body.get("now"))
         action = str(body.get("action") or "advise").lower()
         actor = str(body.get("actor") or "Anita Joshi").strip() or "Anita Joshi"
         with self.lock:
-            self.tick(now)
+            self.expire_stale_holds(now)
             row = self.db.execute("SELECT * FROM service_escalations WHERE case_id=?", (case_id,)).fetchone()
             if row is None:
                 raise ApiError(404, f"unknown escalation {case_id}")
             rec = json.loads(row["record"])
             sid = rec.get("shipment_id") or ((rec.get("candidates") or [None])[0])
-            driver_id = rec.get("driver_id") or (self.shipment(sid).get("driver_id") if sid else None)
+            driver_id = rec.get("driver_id") or (self.get_shipment(sid).get("driver_id") if sid else None)
 
             if action in {"approve_exception", "approve"}:
                 if not sid:
                     raise ApiError(400, "escalation has no linked shipment for slot assignment")
                 eta_str = ((rec.get("constraints") or {}).get("planning_eta"))
-                eta_min = to_minutes(eta_str) if eta_str else self.latest_eta(sid)["planning_eta"]
+                eta_min = parse_clock_to_minutes(eta_str) if eta_str else self.get_latest_eta(sid)["planning_eta"]
                 slot_id = body.get("slot_id")
                 if not slot_id:
-                    checks = self.engine.check(sid, eta_min, now=now, allow_rule005=True)
+                    checks = self.engine.evaluate_slot_feasibility(sid, eta_min, now=now, allow_rule005=True)
                     pick = next((c for c in checks if c.feasible), None)
                     if pick is None:
                         raise ApiError(409, "no compatible slot available even with RULE005 override")
                     slot_id = pick.slot_ids[0]
                 ref = str(body.get("warehouse_ref") or f"EXC-{case_id[-6:]}").strip() or f"EXC-{case_id[-6:]}"
-                ok, detail = self.engine.assign_exception(sid, slot_id, eta_min, now=now, warehouse_ref=ref)
+                ok, detail = self.engine.assign_coordinator_override(sid, slot_id, eta_min, now=now, warehouse_ref=ref)
                 if not ok:
                     raise ApiError(409, f"exception approval rejected: {detail}")
                 slot_desc = self._slot_label(slot_id)
                 rec["delivery_status"] = "RESOLVED"
                 rec["resolution"] = {"action": "approve_exception", "slot_id": slot_id, "appointment_id": detail,
-                                     "warehouse_ref": ref, "actor": actor, "resolved_at": hhmm(now)}
+                                     "warehouse_ref": ref, "actor": actor, "resolved_at": format_minutes_as_hhmm(now)}
                 self.db.execute("UPDATE service_escalations SET record=? WHERE case_id=?",
                                 (json.dumps(rec), case_id))
                 self.audit(now, actor, "ESCALATION_APPROVED",
@@ -1343,7 +1372,7 @@ class Service:
             )
             note = str(body.get("note") or default_note).strip()
             rec["delivery_status"] = "RESOLVED"
-            rec["resolution"] = {"action": action.upper(), "note": note, "actor": actor, "resolved_at": hhmm(now)}
+            rec["resolution"] = {"action": action.upper(), "note": note, "actor": actor, "resolved_at": format_minutes_as_hhmm(now)}
             self.db.execute("UPDATE service_escalations SET record=? WHERE case_id=?", (json.dumps(rec), case_id))
             self.audit(now, actor, "ESCALATION_REJECTED" if action == "reject" else "ESCALATION_RESOLVED",
                        {"case_id": case_id, "shipment_id": sid, "note": note})
@@ -1352,14 +1381,14 @@ class Service:
             return 200, {"status": "RESOLVED", "action": action.upper(), "case_id": case_id, "note": note}
 
     def board(self, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(query.get("now"))
+        now = parse_simulation_clock(query.get("now"))
         with self.lock:
-            self.tick(now)
-            return 200, {"now": hhmm(now), "board": self.engine.board(now)}
+            self.expire_stale_holds(now)
+            return 200, {"now": format_minutes_as_hhmm(now), "board": self.engine.get_slot_board(now)}
 
     def integrity(self) -> tuple[int, dict[str, Any]]:
         with self.lock:
-            conflicts = self.engine.conflicts()
+            conflicts = self.engine.find_schedule_conflicts()
             blocking = {key: value for key, value in conflicts.items()
                         if key != "preexisting_appointment_overlaps"}
             conflict_count = sum(len(v) if isinstance(v, list) else (1 if v else 0) for v in blocking.values())
@@ -1392,22 +1421,22 @@ class Service:
             "cluster_api_status": "NOT_CONNECTED",
         }
 
-    def activity(self, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(query.get("now", "10:30"))
+    def get_facility_activity(self, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        now = parse_simulation_clock(query.get("now", "10:30"))
         fac = query.get("facility_id") or query.get("facility") or TRAINING_FACILITY_ID
         with self.lock:
-            board = self.engine.board(now, facility_id=fac)
+            board = self.engine.get_slot_board(now, facility_id=fac)
             docks = []
-            for dock in self.engine.docks(fac):
-                slots = [slot for slot in self.engine.slots(fac) if slot["dock_id"] == dock["dock_id"]]
-                events = self.engine.dock_events(dock["dock_id"])
+            for dock in self.engine.list_docks(fac):
+                slots = [slot for slot in self.engine.list_slots(fac) if slot["dock_id"] == dock["dock_id"]]
+                events = self.engine.list_dock_events(dock["dock_id"])
                 docks.append({
                     "dock": dock["dock_code"],
                     "type": dock["dock_type"],
                     "slots": [
                         (lambda st, sid, s_end: {
                             "slot_id": slot["slot_id"],
-                            "start": to_minutes(slot["slot_start_ts"]),
+                            "start": parse_clock_to_minutes(slot["slot_start_ts"]),
                             "end": s_end,
                             "state": "FREE" if (s_end <= now and st in ("BOOKED", "WIP")) else st,
                             "shipment_id": None if (s_end <= now and st in ("BOOKED", "WIP")) else (sid or None),
@@ -1415,7 +1444,7 @@ class Service:
                         })(
                             board[slot["slot_id"]][0].rstrip("!"),
                             board[slot["slot_id"]][1],
-                            to_minutes(slot["slot_end_ts"]),
+                            parse_clock_to_minutes(slot["slot_end_ts"]),
                         )
                         for slot in slots
                     ],
@@ -1443,8 +1472,8 @@ class Service:
                             s.shipment_id""", (fac,)
             ):
                 shipment = dict(row)
-                eta = self.latest_eta(shipment["shipment_id"])
-                shipment["eta"] = hhmm(eta["planning_eta"])
+                eta = self.get_latest_eta(shipment["shipment_id"])
+                shipment["eta"] = format_minutes_as_hhmm(eta["planning_eta"])
                 shipment["eta_confidence"] = eta["confidence"]
                 shipment["slot_start"] = (
                     shipment["slot_start_ts"][11:16] if shipment["slot_start_ts"] else None)
@@ -1462,8 +1491,8 @@ class Service:
                    GROUP BY h.group_key ORDER BY h.created_min DESC""", (fac,))]
             hold_by_shp: dict[str, dict[str, Any]] = {}
             for hold in holds:
-                hold["created_at"] = hhmm(hold.pop("created_min"))
-                hold["expires_at"] = hhmm(hold.pop("expires_min")) if hold["expires_min"] is not None else None
+                hold["created_at"] = format_minutes_as_hhmm(hold.pop("created_min"))
+                hold["expires_at"] = format_minutes_as_hhmm(hold.pop("expires_min")) if hold["expires_min"] is not None else None
                 hold["slot_ids"] = (hold["slot_ids"] or "").split(",")
                 slot_row = self.db.execute(
                     "SELECT d.dock_code, sl.slot_start_ts, sl.slot_end_ts"
@@ -1497,7 +1526,7 @@ class Service:
                           m.parsed_intent, m.message_text, t.shipment_id
                    FROM chat_messages m JOIN chat_threads t USING (thread_id)
                    WHERE m.is_duplicate=0 AND substr(m.message_ts, 12, 5)<=?
-                   ORDER BY m.message_ts DESC LIMIT 20""", (hhmm(now),)):
+                   ORDER BY m.message_ts DESC LIMIT 20""", (format_minutes_as_hhmm(now),)):
                 activities.append({
                     "audit_id": f"seed-{row['chat_message_id']}",
                     "time": row["message_ts"][11:16],
@@ -1561,14 +1590,14 @@ class Service:
                 if sid:
                     rec["shipment_id"] = sid
                     if not rec.get("driver_id"):
-                        shp_row = self.shipment(sid)
+                        shp_row = self.get_shipment(sid)
                         if shp_row:
                             rec["driver_id"] = shp_row.get("driver_id")
                     eta_str = (rec.get("constraints") or {}).get("planning_eta")
-                    eta_min = max(now, to_minutes(eta_str) if eta_str else self.latest_eta(sid)["planning_eta"])
+                    eta_min = max(now, parse_clock_to_minutes(eta_str) if eta_str else self.get_latest_eta(sid)["planning_eta"])
                     override_options = [
-                        {"slot_id": c.slot_ids[0], "dock": c.dock, "start": hhmm(c.start), "unload_ends": hhmm(c.end)}
-                        for c in self.engine.check(sid, eta_min, now=now, allow_rule005=True) if c.feasible
+                        {"slot_id": c.slot_ids[0], "dock": c.dock, "start": format_minutes_as_hhmm(c.start), "unload_ends": format_minutes_as_hhmm(c.end)}
+                        for c in self.engine.evaluate_slot_feasibility(sid, eta_min, now=now, allow_rule005=True) if c.feasible
                     ][:3]
                 rec["override_options"] = override_options
                 escalations.append(rec)
@@ -1582,7 +1611,7 @@ class Service:
             ]
 
             return 200, {
-                "now": hhmm(now),
+                "now": format_minutes_as_hhmm(now),
                 "facility": fac,
                 "threads": threads,
                 "mode": "LIVE",
@@ -1593,7 +1622,7 @@ class Service:
                 "escalations": escalations,
                 "activity": activities,
                 "driver_chats": driver_chats,
-                "training_agents": TRAINING_AGENTS,
+                "training_agents": TRAINING_ROLEPLAY_PROFILES,
             }
 
     def agent_events(self, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
@@ -1610,7 +1639,7 @@ class Service:
                 continue
             decision = ev.get("decision") or {}
             events.append({
-                "time": ev.get("time", hhmm(0)),
+                "time": ev.get("time", format_minutes_as_hhmm(0)),
                 "received_min": ev.get("ts", 0),
                 "sender": ev.get("sender", "SYSTEM"),
                 "thread": ev.get("thread", ""),
@@ -1668,7 +1697,7 @@ class Service:
 
     # ----- UAT dock mock/update & clean wipe --------------------------------
     def update_dock_state(self, dock_code: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(body.get("now") or "12:00")
+        now = parse_simulation_clock(body.get("now") or "12:00")
         action = str(body.get("action") or "open").strip().lower()
         actor = str(body.get("actor") or "UAT-Tester").strip() or "UAT-Tester"
         code = dock_code.strip().upper()
@@ -1697,7 +1726,7 @@ class Service:
                             f"UPDATE appointments SET appointment_status='CANCELLED', is_current=0,"
                             f" cancelled_at=?, cancellation_reason='Cleared via UAT dock reset', updated_at=?"
                             f" WHERE slot_id IN ({ph}) AND is_current=1",
-                            (ts(now), ts(now), *slot_ids),
+                            (format_minutes_as_iso(now), format_minutes_as_iso(now), *slot_ids),
                         )
                         self.db.execute(
                             f"UPDATE slot_holds SET state='RELEASED' WHERE slot_id IN ({ph})"
@@ -1709,8 +1738,8 @@ class Service:
                 return 200, {"status": "OPEN", "dock": code}
 
             if action in {"outage", "maintenance", "overrun"}:
-                start_m = parse_now(body.get("start") or hhmm(now))
-                end_m = parse_now(body["end"]) if body.get("end") else min(start_m + 60, 23 * 60 + 59)
+                start_m = parse_simulation_clock(body.get("start") or format_minutes_as_hhmm(now))
+                end_m = parse_simulation_clock(body["end"]) if body.get("end") else min(start_m + 60, 23 * 60 + 59)
                 if end_m <= start_m:
                     raise ApiError(400, "end time must be after start time")
                 reason = str(body.get("reason") or f"UAT mock {action} on {code}").strip()
@@ -1719,27 +1748,27 @@ class Service:
                 self.db.execute(
                     "INSERT INTO dock_status_events(dock_event_id, dock_id, event_type, event_start_ts,"
                     " event_end_ts, reason, created_at) VALUES (?,?,?,?,?,?,?)",
-                    (ev_id, dock_id, ev_type, ts(start_m), ts(end_m), reason, ts(now)),
+                    (ev_id, dock_id, ev_type, format_minutes_as_iso(start_m), format_minutes_as_iso(end_m), reason, format_minutes_as_iso(now)),
                 )
                 self.audit(now, actor, f"DOCK_{action.upper()}",
-                           {"dock": code, "event_id": ev_id, "start": hhmm(start_m), "end": hhmm(end_m), "reason": reason})
+                           {"dock": code, "event_id": ev_id, "start": format_minutes_as_hhmm(start_m), "end": format_minutes_as_hhmm(end_m), "reason": reason})
                 EVENT_BUS.publish({"type": "board_updated", "dock": code, "action": action})
                 return 200, {"status": ev_type, "dock": code, "event_id": ev_id,
-                             "start": hhmm(start_m), "end": hhmm(end_m), "reason": reason}
+                             "start": format_minutes_as_hhmm(start_m), "end": format_minutes_as_hhmm(end_m), "reason": reason}
 
             if action == "book":
                 sid = str(body.get("shipment_id") or "SHP1017").strip().upper()
-                self.shipment(sid)
-                start_m = parse_now(body.get("start") or hhmm(now))
+                self.get_shipment(sid)
+                start_m = parse_simulation_clock(body.get("start") or format_minutes_as_hhmm(now))
                 slot = self.db.execute(
                     "SELECT slot_id, slot_start_ts, slot_end_ts FROM appointment_slots"
                     " WHERE dock_id=? AND to_minutes(slot_end_ts) > ? ORDER BY slot_start_ts LIMIT 1",
                     (dock_id, start_m),
                 ).fetchone()
                 if slot is None:
-                    raise ApiError(404, f"no slot found on {code} after {hhmm(start_m)}")
+                    raise ApiError(404, f"no slot found on {code} after {format_minutes_as_hhmm(start_m)}")
                 ref = str(body.get("warehouse_ref") or f"MOCK-{code}").strip()
-                apt_id = self.engine._swap_appointment(
+                apt_id = self.engine._replace_active_appointment(
                     sid, slot["slot_id"], now=now, warehouse_ref=ref,
                     source="MANUAL_OVERRIDE", cancel_reason="Replaced by UAT dock mock booking",
                 )
@@ -1754,7 +1783,7 @@ class Service:
 
     def wipe_uat(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Clear all operational bookings, holds, outages, chats, and escalations so every slot is open."""
-        now = parse_now(body.get("now") or "12:00")
+        now = parse_simulation_clock(body.get("now") or "12:00")
         with self.lock:
             self.db.execute("PRAGMA foreign_keys = OFF")
             try:
@@ -1774,7 +1803,7 @@ class Service:
                 self.db.execute(
                     "UPDATE shipments SET current_status='PLANNED', latest_eta_ts=NULL, updated_at=?"
                     " WHERE current_status NOT IN ('COMPLETED','CANCELLED')",
-                    (ts(now),),
+                    (format_minutes_as_iso(now),),
                 )
             finally:
                 self.db.execute("PRAGMA foreign_keys = ON")
@@ -1795,7 +1824,7 @@ class Service:
             self.db.execute(
                 "INSERT INTO service_sessions (token, role, actor, driver_id, facility_id, created_ts)"
                 " VALUES (?, ?, ?, ?, ?, ?)",
-                (token, role, actor, driver_id, facility_id, ts(parse_now("10:30"))),
+                (token, role, actor, driver_id, facility_id, format_minutes_as_iso(parse_simulation_clock("10:30"))),
             )
             self.db.commit()
         return token
@@ -1882,17 +1911,17 @@ class Service:
         }
 
     def appointment_checkin(self, apt_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(body.get("now") or "10:30")
+        now = parse_simulation_clock(body.get("now") or "10:30")
         code = str(body.get("code") or "").strip()
         with self.lock:
-            ok, http_status, msg = self.engine.checkin(apt_id, code, now=now)
+            ok, http_status, msg = self.engine.checkin_appointment(apt_id, code, now=now)
             if not ok:
                 raise ApiError(http_status, msg)
             EVENT_BUS.publish({"type": "board_updated", "appointment_id": apt_id, "stage": "CHECKED_IN"})
             return 200, {"status": "CHECKED_IN", "stage": "CHECKED_IN", "appointment_id": apt_id, "message": msg}
 
     def appointment_start_loading(self, apt_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(body.get("now") or "10:30")
+        now = parse_simulation_clock(body.get("now") or "10:30")
         with self.lock:
             ok, http_status, msg = self.engine.start_loading(apt_id, now=now)
             if not ok:
@@ -1901,7 +1930,7 @@ class Service:
             return 200, {"status": "LOADING", "stage": "LOADING", "appointment_id": apt_id, "message": msg}
 
     def appointment_release_bay(self, apt_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(body.get("now") or "10:30")
+        now = parse_simulation_clock(body.get("now") or "10:30")
         with self.lock:
             ok, http_status, msg = self.engine.release_bay(apt_id, now=now)
             if not ok:
@@ -1910,17 +1939,17 @@ class Service:
             return 200, {"status": "READY_CHECKOUT", "stage": "READY_CHECKOUT", "appointment_id": apt_id, "message": msg}
 
     def appointment_checkout(self, apt_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(body.get("now") or "10:30")
+        now = parse_simulation_clock(body.get("now") or "10:30")
         force = bool(body.get("force"))
         with self.lock:
-            details = self.engine.appointment_details(apt_id)
-            ok, http_status, msg = self.engine.checkout(apt_id, now=now, force=force)
+            details = self.engine.get_appointment_details(apt_id)
+            ok, http_status, msg = self.engine.checkout_appointment(apt_id, now=now, force=force)
             if not ok:
                 raise ApiError(http_status, msg)
             if details:
                 self.db.execute(
                     "UPDATE service_threads SET closed=1, closed_at=? WHERE shipment_id=?",
-                    (ts(now), details["shipment_id"]),
+                    (format_minutes_as_iso(now), details["shipment_id"]),
                 )
                 self.db.commit()
             EVENT_BUS.publish({"type": "board_updated", "appointment_id": apt_id, "stage": "DEPARTED"})
@@ -1928,7 +1957,7 @@ class Service:
                          "thread_closed": True, "message": msg}
 
     def appointment_no_show(self, apt_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(body.get("now") or "10:30")
+        now = parse_simulation_clock(body.get("now") or "10:30")
         with self.lock:
             ok, http_status, msg = self.engine.mark_no_show(apt_id, now=now)
             if not ok:
@@ -1937,11 +1966,11 @@ class Service:
             return 200, {"status": "NO_SHOW", "stage": "NO_SHOW", "appointment_id": apt_id, "message": msg}
 
     def thread_close(self, thread_key: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        now = parse_now(body.get("now") or "10:30")
+        now = parse_simulation_clock(body.get("now") or "10:30")
         with self.lock:
             self.db.execute(
                 "UPDATE service_threads SET closed=1, closed_at=? WHERE thread_key=?",
-                (ts(now), thread_key),
+                (format_minutes_as_iso(now), thread_key),
             )
             self.db.commit()
         return 200, {"status": "CLOSED", "thread_key": thread_key}
@@ -1957,18 +1986,18 @@ class Service:
 
     def proactive_ping(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Proactively ping IN_TRANSIT drivers within 60 min of ETA (no GPS)."""
-        now = parse_now(body.get("now") or "10:30")
+        now = parse_simulation_clock(body.get("now") or "10:30")
         pinged = []
         with self.lock:
             rows = self.db.execute(
                 "SELECT shipment_id, driver_id FROM shipments WHERE current_status='IN_TRANSIT'"
             ).fetchall()
             for r in rows:
-                eta = self.latest_eta(r["shipment_id"])["planning_eta"]
+                eta = self.get_latest_eta(r["shipment_id"])["planning_eta"]
                 if 0 < eta - now <= 60:
-                    msg = f"Proactive check-in ({hhmm(now)}): where are you now? Reply with your current location or updated ETA."
+                    msg = f"Proactive check-in ({format_minutes_as_hhmm(now)}): where are you now? Reply with your current location or updated ETA."
                     self._log_chat(r["driver_id"], "bot", now, msg, "Assistant")
-                    pinged.append({"driver_id": r["driver_id"], "shipment_id": r["shipment_id"], "eta": hhmm(eta)})
+                    pinged.append({"driver_id": r["driver_id"], "shipment_id": r["shipment_id"], "eta": format_minutes_as_hhmm(eta)})
             self.db.commit()
         return 200, {"pinged": pinged, "count": len(pinged)}
 
@@ -2079,7 +2108,7 @@ class Service:
                     self.db.execute(
                         "INSERT INTO appointment_slots (slot_id, facility_id, dock_id, slot_start_ts, slot_end_ts, slot_status, created_at)"
                         " VALUES (?, ?, ?, ?, ?, 'OPEN', ?)",
-                        (slot_id, fid, dock_id, f"2026-04-02T{hour:02d}:00:00", f"2026-04-02T{hour+1:02d}:00:00", ts(parse_now("06:00"))),
+                        (slot_id, fid, dock_id, f"2026-04-02T{hour:02d}:00:00", f"2026-04-02T{hour+1:02d}:00:00", format_minutes_as_iso(parse_simulation_clock("06:00"))),
                     )
                     slots_created += 1
             self.db.commit()
@@ -2094,9 +2123,9 @@ class Service:
                 if isinstance(role, str) else role
             )
         message = body.get("message")
-        if not isinstance(agent_id, str) or agent_id not in TRAINING_AGENTS:
+        if not isinstance(agent_id, str) or agent_id not in TRAINING_ROLEPLAY_PROFILES:
             raise ApiError(400, "agent_id must identify one of the four drivers or the facility agent")
-        profile = TRAINING_AGENTS[agent_id]
+        profile = TRAINING_ROLEPLAY_PROFILES[agent_id]
         if role is not None and (
             not isinstance(role, str) or role not in {"driver", "facility"} or role != profile["role"]
         ):
@@ -2104,7 +2133,7 @@ class Service:
         if not isinstance(message, str) or not message.strip():
             raise ApiError(400, "message is required")
         try:
-            return 200, training_agent_respond(agent_id, message)
+            return 200, generate_training_reply(agent_id, message)
         except ValueError as exc:
             raise ApiError(400, str(exc)) from exc
 
@@ -2113,7 +2142,7 @@ class Service:
 # HTTP layer
 # ---------------------------------------------------------------------------
 ROUTES = [
-    ("POST", re.compile(r"/messages"), lambda s, m, b, q: s.post_message(b)),
+    ("POST", re.compile(r"/messages"), lambda s, m, b, q: s.handle_chat_message(b)),
     ("POST", re.compile(r"/training/agent"), lambda s, m, b, q: s.training_agent(b)),
     ("POST", re.compile(r"/holds"), lambda s, m, b, q: s.post_hold(b)),
     ("POST", re.compile(r"/holds/([^/]+)/request"), lambda s, m, b, q: s.request_hold(m[0], b)),
@@ -2126,7 +2155,7 @@ ROUTES = [
     ("GET", re.compile(r"/health"), lambda s, m, b, q: s.health()),
     ("GET", re.compile(r"/deployment/status"), lambda s, m, b, q: s.deployment_status()),
     ("GET", re.compile(r"/integrity"), lambda s, m, b, q: s.integrity()),
-    ("GET", re.compile(r"/activity"), lambda s, m, b, q: s.activity(q)),
+    ("GET", re.compile(r"/activity"), lambda s, m, b, q: s.get_facility_activity(q)),
     ("GET", re.compile(r"/agent-events"), lambda s, m, b, q: s.agent_events(q)),
     ("GET", re.compile(r"/audit"), lambda s, m, b, q: s.audit_log(q)),
     ("POST", re.compile(r"/docks/([^/]+)/state"), lambda s, m, b, q: s.update_dock_state(m[0], b)),
@@ -2145,11 +2174,11 @@ ROUTES = [
     ("POST", re.compile(r"/facilities/onboard"), lambda s, m, b, q: s.onboard_facility(b)),
     ("POST", re.compile(r"/proactive/ping"), lambda s, m, b, q: s.proactive_ping(b)),
     ("GET", re.compile(r"/stream"), lambda s, m, b, q: s.stream_events(s)),
-] + SELF_HEALING_ROUTES
+]
 
 
 def dispatch_api_request(
-    service: Service,
+    service: YardOperationsService,
     method: str,
     raw_path: str,
     query: dict[str, str] | None = None,
@@ -2233,12 +2262,12 @@ def dispatch_api_request(
     return status, payload
 
 
-def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
+def make_handler(service: YardOperationsService) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "SetuHaulService/1.0"
 
         def _serve_html(self, filename: str) -> None:
-            page = Path(__file__).with_name(filename).read_bytes()
+            page = (PROJECT_ROOT / "legacy" / "html" / filename).read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(page)))
@@ -2275,7 +2304,7 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
-            dist_dir = Path(__file__).parent / "setu-ui" / "dist" / "setu-ui" / "browser"
+            dist_dir = PROJECT_ROOT / "setu-ui" / "dist" / "setu-ui" / "browser"
             if dist_dir.exists():
                 rel = path.lstrip("/")
                 asset = dist_dir / rel if rel else dist_dir / "index.html"
@@ -2337,7 +2366,7 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def make_server(service: Service, host: str = "127.0.0.1", port: int = 8080) -> ThreadingHTTPServer:
+def make_server(service: YardOperationsService, host: str = "127.0.0.1", port: int = 8080) -> ThreadingHTTPServer:
     return ThreadingHTTPServer((host, port), make_handler(service))
 
 
@@ -2348,20 +2377,20 @@ def main() -> int:
     parser.add_argument("--db", default=":memory:", help="SQLite file (seeded if new); default in-memory seed")
     parser.add_argument("--live", action="store_true", help="use the NVIDIA triage agent when NVIDIA_API_KEY is set")
     args = parser.parse_args()
-    load_secret_env()
+    load_runtime_secrets()
     agent = None
     if args.live:
-        load_nvidia_env()
+        load_nvidia_api_env()
         if os.environ.get("USE_DECISION1", "").lower() == "true" or (
             os.environ.get("GEMINI_API_KEY") and not os.environ.get("NVIDIA_API_KEY")
         ):
-            agent = ask_decision1_agent
+            agent = classify_with_gemini_decision1
         elif os.environ.get("NVIDIA_API_KEY"):
-            agent = ask_agent
+            agent = classify_with_nvidia_agent
         else:
             print("--live ignored: neither GEMINI_API_KEY nor NVIDIA_API_KEY is set; using deterministic triage")
     db_target = resolve_database_target(args.db)
-    server = make_server(Service(db_target, agent=agent), args.host, args.port)
+    server = make_server(YardOperationsService(db_target, agent=agent), args.host, args.port)
     safe_target = "postgresql://***" if is_postgres_dsn(db_target) else db_target
     print(f"SetuHaul service on http://{args.host}:{server.server_port} (db={safe_target}, live={agent is not None})")
     try:
