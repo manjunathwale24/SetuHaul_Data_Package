@@ -1,43 +1,27 @@
-# GitHub Secrets Required for the Deploy Pipeline
+# GitHub Secrets & AWS Setup Required for SetuHaul Serverless Deploy
 
-The workflow `SetuHaul_Data_Package/.github/workflows/deploy.yml` requires the following
-repository secrets. Add them in GitHub at:
+The workflow [deploy.yml](file:///Users/manjunath/setu/SetuHaul_Data_Package/.github/workflows/deploy.yml) uses **GitHub Actions OIDC** instead of long-lived IAM access keys.
 
-**Settings → Secrets and variables → Actions → New repository secret**
+## 1. GitHub Repository Secret
 
-| Secret | Description | Example |
-|--------|-------------|---------|
-| `AWS_ACCESS_KEY_ID` | AWS IAM access key with permissions for Lambda, ECR, EKS, and Secrets Manager | `AKIA...` |
-| `AWS_SECRET_ACCESS_KEY` | AWS secret key for the above IAM user | `wJalr...` |
-| `VERCEL_TOKEN` | Vercel API token for `vercel --prod` deployments | Create at vercel.com/account → tokens |
+Add at **Settings → Secrets and variables → Actions → New repository secret**:
 
-## IAM permissions needed
+| Secret | Description |
+|---|---|
+| `AWS_DEPLOY_ROLE_ARN` | IAM Role ARN trusted by `token.actions.githubusercontent.com` for your repo (`main` branch) with permissions to run `cdk deploy` |
 
-The IAM user/role whose keys are stored above needs at least:
+## 2. One-Time AWS Prerequisites (`ap-southeast-2`)
 
-- `lambda:UpdateFunctionCode`, `lambda:PublishVersion`, `lambda:InvokeFunction`
-- `ecr:*` (create repository, get auth token, put image)
-- `eks:DescribeCluster`, `eks:UpdateKubeconfig`
-- `k8s` API RBAC: `patch`/`update` on deployments in the `setuhaul` namespace
-- `cloudwatch:PutMetricData` (optional, used by the DevOps Agent locally)
-
-## Vercel token
-
-1. Go to https://vercel.com/account/tokens
-2. Create a token (name it `setuhaul-deploy`)
-3. Copy it and add as `VERCEL_TOKEN` in GitHub secrets
-
-The Vercel project is already linked: `.vercel/project.json`
-(`projectId: prj_GpntS6U8ySpQk6iEPtPwk70LtXi2`, org `team_0UdxAXStkxNUsSWTctKRgspR`).
-
-## How the pipeline runs
-
-On every push to `main` touching `devops_agent/**` or `SetuHaul_Data_Package/**`:
-
-1. **test** — runs `e2e_tests.py` against the live EKS backend + Vercel UI
-2. **deploy-lambda** — zips `devops_agent/lambda_function.py` and updates the `setuhaul-devops-agent` Lambda
-3. **deploy-vercel** — runs `vercel --prod` from `SetuHaul_Data_Package/`
-4. **deploy-eks** — builds/pushes Docker image to ECR, then applies k8s manifests to `setuhaul-cluster`
-5. **verify** — invokes the Lambda, curls the Vercel URLs, and confirms the EKS rollout status
-
-All deploy jobs depend on `test` passing; `verify` runs only after all three deploys succeed.
+1. **Bootstrap CDK** (one-time per account/region):
+   ```bash
+   cdk bootstrap aws://<ACCOUNT_ID>/ap-southeast-2
+   ```
+2. **Populate Secrets Manager (`setuhaul/app-secrets`)** created by the stack:
+   * `GEMINI_API_KEY`: Google AI Studio key for `gemini-decision-1`
+   * `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_HOST`: Langfuse Cloud credentials
+   * `NVIDIA_API_KEY`: Optional local/fallback key
+3. **Verify Amazon Ergo inference profile availability** in your deployment region:
+   ```bash
+   aws bedrock list-inference-profiles --region ap-southeast-2 | grep ergo
+   ```
+   *(If deploying Bedrock AgentCore Runtime separately, build `agentcore_runtime/Dockerfile.agentcore` for `linux/arm64` and configure VPC mode + authorizer.)*

@@ -27,20 +27,21 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
+from db.adapter import DB_OPERATIONAL_ERRORS, is_postgres_dsn, resolve_database_target
+from decision_agent import ask_decision1_agent, generate_human_reply, load_secret_env
 from conversation_graph import build_message_graph
 from brief_scenarios import HANDOFF_FIELDS, _normalize_clock, revise_eta, shipment_card
 from guards import guard_answer, to_minutes
-from nvidia_agents import AgentRole, NVIDIAClientError, ask_agent, chat_text, load_nvidia_env
-from slot_engine import HOLD_TTL_MIN, HOLDS_SCHEMA, SlotCheck, SlotEngine, hhmm, ts
-from training_agents import AGENTS as TRAINING_AGENTS, respond as training_agent_respond
-
-# Self-healing agent routes (mounted under /self-healing/*)
-from self_healing_api import SELF_HEALING_ROUTES  # noqa: E402
-
-from conversation_graph import build_message_graph
-from brief_scenarios import HANDOFF_FIELDS, _normalize_clock, revise_eta, shipment_card
-from guards import guard_answer, to_minutes
-from nvidia_agents import AgentRole, NVIDIAClientError, ask_agent, chat_text, load_nvidia_env
+from nvidia_agents import AgentRole, NVIDIAClientError, ask_agent, load_nvidia_env
+from observability.telemetry import (
+    emit_emf,
+    flush_langfuse,
+    get_langchain_callbacks,
+    log_http_access,
+    observe_step,
+    score_current_trace,
+    trace_context,
+)
 from slot_engine import HOLD_TTL_MIN, HOLDS_SCHEMA, SlotCheck, SlotEngine, hhmm, ts
 from training_agents import AGENTS as TRAINING_AGENTS, respond as training_agent_respond
 
@@ -337,6 +338,8 @@ class Service:
 
     @staticmethod
     def _is_seeded(db_path: str) -> bool:
+        if is_postgres_dsn(db_path):
+            return True  # SlotEngine runs idempotent seed_postgres_if_empty()
         if db_path == ":memory:" or not Path(db_path).exists():
             return False
         with sqlite3.connect(db_path) as probe:
@@ -421,32 +424,81 @@ class Service:
 
     def triage(self, payload: dict[str, Any], deterministic: dict[str, Any], *, driver: bool) -> dict[str, Any]:
         """Advisory triage. The live agent only annotates; deterministic rules decide the outcome."""
-        source, raw, error = "deterministic", deterministic, None
-        if self.agent is not None:
-            try:
-                raw, source = self.agent(AgentRole.TRIAGE, payload), "agent"
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-        guarded, violations = guard_answer(raw, None, payload)
-        if driver and guarded.get("verification") == "VERIFIED":
-            violations.append("driver report cannot be VERIFIED without independent confirmation")
-            guarded["verification"] = "UNVERIFIED"
-        return {"source": source, "answer": guarded, "violations": violations, "agent_error": error}
+        with observe_step(
+            "triage-message",
+            as_type="agent",
+            input_data={"driver": driver, "message": payload.get("message") or payload.get("report")},
+        ) as obs:
+            source, raw, error = "deterministic", deterministic, None
+            if self.agent is not None:
+                try:
+                    raw, source = self.agent(AgentRole.TRIAGE, payload), "agent"
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+            with observe_step(
+                "validate-triage-guardrails",
+                as_type="guardrail",
+                input_data=raw,
+                metadata={"driver": driver},
+            ) as guard_obs:
+                guarded, violations = guard_answer(raw, None, payload)
+                if driver and guarded.get("verification") == "VERIFIED":
+                    violations.append("driver report cannot be VERIFIED without independent confirmation")
+                    guarded["verification"] = "UNVERIFIED"
+                if guard_obs is not None:
+                    guard_obs.update(output={"passed": not violations, "violations": violations})
+                score_current_trace("guard_violations", float(len(violations)))
+            out = {"source": source, "answer": guarded, "violations": violations, "agent_error": error}
+            if obs is not None:
+                obs.update(output={"source": source, "action": guarded.get("action"), "verification": guarded.get("verification")})
+            return out
 
     def _run_agent(self, role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
         """Run one agent role (live LLM if configured, else deterministic stand-in).
         Returns a guarded, structured decision with role and source."""
-        source, raw, error = "deterministic", None, None
-        if self.agent is not None:
-            try:
-                raw, source = self.agent(role, scenario), "agent"
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-        if raw is None:
-            raw = self._det_agent(role, scenario)
-        guarded, violations = guard_answer(raw, None, scenario)
-        return {"role": role.value, "source": source, "decision": guarded,
-                "violations": violations, "agent_error": error}
+        with observe_step(
+            f"evaluate-{role.value.replace('_', '-')}",
+            as_type="agent",
+            input_data={"role": role.value, "feasible_ids": (scenario.get("deterministic_feasibility") or {}).get("feasible_ids")},
+        ) as obs:
+            source, raw, error = "deterministic", None, None
+            if self.agent is not None:
+                try:
+                    raw, source = self.agent(role, scenario), "agent"
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+            if raw is None:
+                raw = self._det_agent(role, scenario)
+            with observe_step(
+                "validate-agent-guardrails",
+                as_type="guardrail",
+                input_data=raw,
+                metadata={"role": role.value},
+            ) as guard_obs:
+                guarded, violations = guard_answer(raw, None, scenario)
+                if guard_obs is not None:
+                    guard_obs.update(output={"passed": not violations, "violations": violations})
+            out = {"role": role.value, "source": source, "decision": guarded,
+                   "violations": violations, "agent_error": error}
+            if obs is not None:
+                obs.update(output={"source": source, "selected_id": guarded.get("selected_id"), "action": guarded.get("action")})
+            return out
+
+    @staticmethod
+    def _check_reply_hallucinations(text: str, facts: dict[str, Any]) -> str | None:
+        if not text or len(text.split()) < 7:
+            return "too_short"
+        facts_str = json.dumps(facts)
+        if re.search(r"\b(?:unload_ends|REQUESTED|OPTIONS|ESCALATED|CLARIFY)\b", text):
+            return "internal_code"
+        if facts.get("options") and not re.search(r"(?<!D)\b1\b(?!\s*:)", text):
+            return "missing_option_1"
+        if not facts.get("options") and not facts.get("held_bay") and re.search(r"\b(?:bay|option)\s*[1-9]\b", text, re.I):
+            return "hallucinated_bay"
+        for tm in re.findall(r"\b\d{1,2}:\d{2}\b", text):
+            if tm not in facts_str:
+                return "hallucinated_time"
+        return None
 
     def _humanize_reply(self, driver_text: str, facts: dict[str, Any], fallback_reply: str) -> str:
         """Use the live LLM to craft a natural human reply grounded in exact deterministic facts."""
@@ -454,21 +506,36 @@ class Service:
             return fallback_reply
         system = (
             "You are a friendly, natural warehouse dispatcher texting a truck driver on WhatsApp. "
-            "Reply in 1-2 short, warm, human sentences using the exact bay names and times in the facts JSON. "
-            "Never use internal system codes like REQUESTED, OPTIONS, ESCALATED, or CLARIFY — say 'held for "
-            "warehouse approval', 'bay options', etc. Never invent or change any bay or time. "
-            "If options are present, include the option numbers (1, 2, 3) clearly so the driver can reply with a number."
+            "Reply in 1-2 short, warm, human sentences using ONLY the exact bay names, times, "
+            "and options in the facts JSON. Never mention any bay number, slot, option, or clock time "
+            "that does not appear verbatim in the facts JSON. "
+            "Never use internal system codes like REQUESTED, OPTIONS, ESCALATED, or CLARIFY."
         )
         try:
-            text = chat_text(
+            text = generate_human_reply(
                 system,
                 json.dumps({"driver_message": driver_text, "facts": facts}),
-                temperature=0.35,
+                temperature=0.2,
                 max_tokens=512,
                 timeout=12.0,
             )
-            return text or fallback_reply
+            with observe_step(
+                "validate-reply-hallucinations",
+                as_type="guardrail",
+                input_data={"candidate_reply": text, "facts": facts},
+            ) as guard_obs:
+                reason = self._check_reply_hallucinations(text, facts)
+                if guard_obs is not None:
+                    guard_obs.update(output={"passed": reason is None, "reason": reason})
+            if reason is not None:
+                emit_emf({"HumanizerFallbacks": (1, "Count")}, properties={"reason": reason})
+                score_current_trace("humanizer_fallback", 1.0, comment=reason)
+                return fallback_reply
+            score_current_trace("humanizer_fallback", 0.0)
+            return text
         except Exception:
+            emit_emf({"HumanizerFallbacks": (1, "Count")}, properties={"reason": "exception"})
+            score_current_trace("humanizer_fallback", 1.0, comment="exception")
             return fallback_reply
 
     def _log_chat(self, driver_id: str | None, who: str, now: int, text: str, meta: str) -> None:
@@ -496,13 +563,39 @@ class Service:
         for key in ("external_id", "sender", "text"):
             if not isinstance(body.get(key), str) or not body[key].strip():
                 raise ApiError(400, f"{key} is required")
+        sender = body["sender"].strip()
+        text = body["text"].strip()
+        thread_key = str(body.get("thread_id") or f"DIRECT-{sender}")
+        is_driver = self._is_driver(sender)
+        trace_name = "handle-driver-message" if is_driver else "handle-facility-message"
         with self.lock:
             self._auto_confirm = bool(body.get("auto_confirm"))
-            try:
-                result = self.message_graph.invoke({"body": body})
-                return 200, result["response"]
-            finally:
-                self._auto_confirm = False
+            with trace_context(
+                trace_name,
+                as_type="agent",
+                user_id=sender,
+                session_id=thread_key,
+                tags=["langgraph", "driver" if is_driver else "facility"],
+                input_data={"role": "user", "content": text},
+                metadata={"external_id": body["external_id"], "now": body.get("now")},
+            ) as root_obs:
+                try:
+                    callbacks = get_langchain_callbacks()
+                    cfg = {"callbacks": callbacks} if callbacks else None
+                    result = self.message_graph.invoke({"body": body}, config=cfg)
+                    resp = result["response"]
+                    if root_obs is not None:
+                        root_obs.update(
+                            output={"role": "assistant", "content": resp.get("reply") or resp.get("question") or resp.get("status")},
+                            metadata={
+                                "status": resp.get("status"),
+                                "shipment_id": resp.get("shipment_id"),
+                                "duplicate": resp.get("duplicate"),
+                            },
+                        )
+                    return 200, resp
+                finally:
+                    self._auto_confirm = False
 
     def _process_message(self, body: dict[str, Any], *, force_emergency: bool = False) -> dict[str, Any]:
         now = parse_now(body.get("now"))
@@ -641,16 +734,27 @@ class Service:
         if revised["planning_eta"] is None and state.get("pending_text"):
             revised = revise_eta(parse_constraints(state["pending_text"])[2], now, history)
         card = shipment_card(self.engine, sid)
+        if revised["planning_eta"] is None and re.search(
+            r"\b(?:arrived\s+early|at\s+(?:the\s+)?gate|gate\s+pe|reached\s+gate|i\s+am\s+here|already\s+here)\b",
+            text, re.I,
+        ):
+            revised = {"eta": now, "confidence": "HIGH", "planning_eta": now, "rule": "driver already at gate -> immediate ETA"}
         if revised["planning_eta"] is None:
-            question = ("What clock time will you reach the gate (for example "
-                        f"{hhmm(min(prev['eta'] + 60, 23 * 60))}), and is there a time by which you must leave?")
+            cant_make_it = bool(re.search(
+                r"\b(?:won'?t\s+(?:be\s+able\s+to\s+)?make\s+it|can'?t\s+make\s+it|cannot\s+make\s+it|unable\s+to\s+(?:reach|make|come)|not\s+coming)\b",
+                text, re.I,
+            ))
+            if cant_make_it:
+                reply = "Understood — thanks for letting us know. Should I cancel your slot or move you to a later time? Reply with a new ETA or 'cancel'."
+            else:
+                reply = "Got it, thanks for the heads-up. Roughly what time do you expect to reach the gate, and do you have a time you must leave by?"
             triage = self.triage({"message": message, "linked": card, "independent_confirmation": []},
-                                 self._answer("CLARIFY", "DRIVER", "UNVERIFIED", question, revised["rule"]),
+                                 self._answer("CLARIFY", "DRIVER", "UNVERIFIED", reply, revised["rule"]),
                                  driver=True)
             self._save_thread(thread_key, sender, now, shipment_id=sid, awaiting="eta", pending_text=None,
                               not_before=not_before, finish_by=finish_by)
             return {"status": "CLARIFY", "shipment_id": sid, "linked_by": linked_by, "missing": ["eta"],
-                    "eta": revised, "question": question, "ask_whom": "DRIVER", "reply": question, "options": [],
+                    "eta": revised, "question": reply, "ask_whom": "DRIVER", "reply": reply, "options": [],
                     "escalation": None, "triage": triage}
 
         if finish_by is not None and finish_by <= revised["planning_eta"]:
@@ -694,11 +798,13 @@ class Service:
                        {"case_id": record["case_id"], "shipment_id": sid, "reason": record["reason"]})
         else:
             case_id = f"SAFETY-{sender}-{now}"
-            record = {"case_id": case_id, "shipment_id": None, "reason": f"Potential driver safety emergency: {text[:160]}",
-                      "candidates": [item["shipment_id"] for item in candidates], "owner": "SetuHaul coordinator",
+            cand_ids = [item["shipment_id"] for item in candidates]
+            record = {"case_id": case_id, "shipment_id": cand_ids[0] if cand_ids else None,
+                      "driver_id": sender, "reason": f"Potential driver safety emergency: {text[:160]}",
+                      "candidates": cand_ids, "owner": "SetuHaul coordinator",
                       "channel": "DISPATCH", "delivery_status": "QUEUED"}
             self.db.execute("INSERT OR REPLACE INTO service_escalations VALUES (?,?,?,?)",
-                            (case_id, candidates[0]["shipment_id"] if candidates else "", now, json.dumps(record)))
+                            (case_id, cand_ids[0] if cand_ids else "", now, json.dumps(record)))
             self.audit(now, sender, "SAFETY_ESCALATED", {"case_id": case_id, "reason": record["reason"]})
 
         self._save_thread(thread_key, sender, now, shipment_id=sid)
@@ -783,9 +889,16 @@ class Service:
             refreshed["reply"] = "That option is no longer available. " + refreshed["reply"]
             return refreshed
 
-        ok, group = self.engine.hold(
-            sid, current, eta["planning_eta"], now=now,
-            not_before=eta.get("not_before"), finish_by=eta.get("finish_by"))
+        with observe_step(
+            "hold-dock-slot",
+            as_type="tool",
+            input_data={"shipment_id": sid, "slot_ids": current.slot_ids, "eta": hhmm(eta["planning_eta"])},
+        ) as hold_obs:
+            ok, group = self.engine.hold(
+                sid, current, eta["planning_eta"], now=now,
+                not_before=eta.get("not_before"), finish_by=eta.get("finish_by"))
+            if hold_obs is not None:
+                hold_obs.update(output={"ok": ok, "group_or_reason": group})
         if not ok:
             refreshed = self._plan(
                 now, sid, eta, "previously offered option", {"message": {"thread_id": thread_key,
@@ -839,8 +952,15 @@ class Service:
 
     def _plan(self, now: int, sid: str, eta: dict[str, Any], linked_by: str, payload: dict[str, Any], *,
               actor: str, persist: bool) -> dict[str, Any]:
-        checks, opts = self.options(sid, eta["planning_eta"], now, not_before=eta.get("not_before"),
-                                    finish_by=eta.get("finish_by"))
+        with observe_step(
+            "check-feasible-slots",
+            as_type="tool",
+            input_data={"shipment_id": sid, "planning_eta": hhmm(eta["planning_eta"]), "now": hhmm(now)},
+        ) as check_obs:
+            checks, opts = self.options(sid, eta["planning_eta"], now, not_before=eta.get("not_before"),
+                                        finish_by=eta.get("finish_by"))
+            if check_obs is not None:
+                check_obs.update(output={"feasible_count": len(opts), "slot_ids": [o["slot_id"] for o in opts]})
         feasible_ids = [o["slot_id"] for o in opts]
         shp = self.engine.shipment(sid)
 
@@ -1179,7 +1299,7 @@ class Service:
             if row is None:
                 raise ApiError(404, f"unknown escalation {case_id}")
             rec = json.loads(row["record"])
-            sid = rec.get("shipment_id")
+            sid = rec.get("shipment_id") or ((rec.get("candidates") or [None])[0])
             driver_id = rec.get("driver_id") or (self.shipment(sid).get("driver_id") if sid else None)
 
             if action in {"approve_exception", "approve"}:
@@ -1216,14 +1336,20 @@ class Service:
                 return 200, {"status": "RESOLVED", "case_id": case_id, "appointment_id": detail,
                              "slot_id": slot_id, "warehouse_ref": ref}
 
-            note = str(body.get("note") or "Dispatch reviewed your case. Hold in safe area until confirmed.").strip()
+            default_note = (
+                "Escalation rejected by Shift Manager. Dispatch declined the request; hold in safe area."
+                if action == "reject"
+                else "Dispatch reviewed your case. Hold in safe area until confirmed."
+            )
+            note = str(body.get("note") or default_note).strip()
             rec["delivery_status"] = "RESOLVED"
-            rec["resolution"] = {"action": action, "note": note, "actor": actor, "resolved_at": hhmm(now)}
+            rec["resolution"] = {"action": action.upper(), "note": note, "actor": actor, "resolved_at": hhmm(now)}
             self.db.execute("UPDATE service_escalations SET record=? WHERE case_id=?", (json.dumps(rec), case_id))
-            self.audit(now, actor, "ESCALATION_RESOLVED", {"case_id": case_id, "shipment_id": sid, "note": note})
+            self.audit(now, actor, "ESCALATION_REJECTED" if action == "reject" else "ESCALATION_RESOLVED",
+                       {"case_id": case_id, "shipment_id": sid, "note": note})
             self._log_chat(driver_id, "bot", now, f"Dispatch update ({actor}): {note}", f"Coordinator ({actor})")
             EVENT_BUS.publish({"type": "board_updated", "shipment_id": sid, "case_id": case_id})
-            return 200, {"status": "RESOLVED", "case_id": case_id, "note": note}
+            return 200, {"status": "RESOLVED", "action": action.upper(), "case_id": case_id, "note": note}
 
     def board(self, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
         now = parse_now(query.get("now"))
@@ -1236,6 +1362,8 @@ class Service:
             conflicts = self.engine.conflicts()
             blocking = {key: value for key, value in conflicts.items()
                         if key != "preexisting_appointment_overlaps"}
+            conflict_count = sum(len(v) if isinstance(v, list) else (1 if v else 0) for v in blocking.values())
+            emit_emf({"IntegrityConflicts": (conflict_count, "Count")})
             return 200, {"ok": not any(blocking.values()), "conflicts": conflicts}
 
     def audit_log(self, query: dict[str, str]) -> tuple[int, dict[str, Any]]:
@@ -1330,12 +1458,31 @@ class Service:
                 """SELECT h.group_key, h.shipment_id, h.state, h.created_min, h.expires_min,
                           s.driver_id, s.priority_code, GROUP_CONCAT(h.slot_id) AS slot_ids
                    FROM slot_holds h JOIN shipments s USING (shipment_id)
-                   WHERE h.state IN ('HELD','REQUESTED')
-                   GROUP BY h.group_key ORDER BY h.created_min DESC""")]
+                   WHERE h.state IN ('HELD','REQUESTED') AND s.destination_facility_id=?
+                   GROUP BY h.group_key ORDER BY h.created_min DESC""", (fac,))]
+            hold_by_shp: dict[str, dict[str, Any]] = {}
             for hold in holds:
                 hold["created_at"] = hhmm(hold.pop("created_min"))
                 hold["expires_at"] = hhmm(hold.pop("expires_min")) if hold["expires_min"] is not None else None
                 hold["slot_ids"] = (hold["slot_ids"] or "").split(",")
+                slot_row = self.db.execute(
+                    "SELECT d.dock_code, sl.slot_start_ts, sl.slot_end_ts"
+                    " FROM appointment_slots sl JOIN docks d USING (dock_id) WHERE sl.slot_id=?",
+                    (hold["slot_ids"][0],),
+                ).fetchone() if hold["slot_ids"] else None
+                if slot_row:
+                    hold["dock_code"] = slot_row["dock_code"]
+                    hold["slot_start"] = slot_row["slot_start_ts"][11:16]
+                    hold["slot_end"] = slot_row["slot_end_ts"][11:16]
+                hold_by_shp.setdefault(hold["shipment_id"], hold)
+            for shipment in shipments:
+                if not shipment.get("appointment_id") and shipment["shipment_id"] in hold_by_shp:
+                    h = hold_by_shp[shipment["shipment_id"]]
+                    shipment["hold_group"] = h["group_key"]
+                    shipment["dock_code"] = h.get("dock_code")
+                    shipment["slot_start"] = h.get("slot_start")
+                    shipment["slot_end"] = h.get("slot_end")
+                    shipment["lifecycle_stage"] = f"HOLD_{h['state']}"
 
             activities = []
             for row in self.db.execute(
@@ -1366,9 +1513,12 @@ class Service:
                 "in_transit": sum(item["current_status"] == "IN_TRANSIT" for item in shipments),
                 "at_gate": sum(item["current_status"] in {"AT_GATE", "WAITING", "IN_DOCK"} for item in shipments),
                 "booked": sum(item["appointment_status"] in {"CONFIRMED", "IN_PROGRESS"} for item in shipments),
-                "pending": sum(item["appointment_status"] == "PENDING_CONFIRMATION" for item in shipments),
+                "pending": sum(item["appointment_status"] == "PENDING_CONFIRMATION" for item in shipments) + len(holds),
                 "alerts": sum(item["priority_code"] == "CRITICAL" for item in shipments)
-                    + sum(item["state"] == "BLOCKED" for dock in docks for item in dock["slots"]),
+                    + sum(item["state"] == "BLOCKED" for dock in docks for item in dock["slots"])
+                    + self.db.execute(
+                        "SELECT COUNT(*) FROM service_escalations WHERE json_extract(record,'$.delivery_status')!='RESOLVED'"
+                    ).fetchone()[0],
             }
             driver_chats: dict[str, list[dict[str, str]]] = {d: [] for d in ("DRV001", "DRV002", "DRV003", "DRV006")}
             for row in self.db.execute(
@@ -1407,10 +1557,15 @@ class Service:
                 if rec.get("delivery_status") == "RESOLVED":
                     continue
                 override_options = []
-                sid = rec.get("shipment_id")
+                sid = rec.get("shipment_id") or ((rec.get("candidates") or [None])[0])
                 if sid:
+                    rec["shipment_id"] = sid
+                    if not rec.get("driver_id"):
+                        shp_row = self.shipment(sid)
+                        if shp_row:
+                            rec["driver_id"] = shp_row.get("driver_id")
                     eta_str = (rec.get("constraints") or {}).get("planning_eta")
-                    eta_min = to_minutes(eta_str) if eta_str else self.latest_eta(sid)["planning_eta"]
+                    eta_min = max(now, to_minutes(eta_str) if eta_str else self.latest_eta(sid)["planning_eta"])
                     override_options = [
                         {"slot_id": c.slot_ids[0], "dock": c.dock, "start": hhmm(c.start), "unload_ends": hhmm(c.end)}
                         for c in self.engine.check(sid, eta_min, now=now, allow_rule005=True) if c.feasible
@@ -1854,6 +2009,11 @@ class Service:
             active_booked = self.db.execute(
                 "SELECT COUNT(*) FROM appointment_slots WHERE facility_id=? AND slot_status='BOOKED'",
                 (fac,),
+            ).fetchone()[0] + self.db.execute(
+                "SELECT COUNT(DISTINCT h.slot_id) FROM slot_holds h"
+                " JOIN appointment_slots sl USING (slot_id)"
+                " WHERE sl.facility_id=? AND h.state IN ('HELD','REQUESTED')",
+                (fac,),
             ).fetchone()[0]
         for i in range(days_count):
             d = (start + timedelta(days=i)).isoformat()
@@ -1988,6 +2148,91 @@ ROUTES = [
 ] + SELF_HEALING_ROUTES
 
 
+def dispatch_api_request(
+    service: Service,
+    method: str,
+    raw_path: str,
+    query: dict[str, str] | None = None,
+    raw_body: bytes | dict[str, Any] = b"",
+    auth_header: str = "",
+    *,
+    request_id: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Shared HTTP + AWS Lambda request dispatcher with Bearer RBAC and CloudWatch EMF logging."""
+    t0 = time.perf_counter()
+    path = raw_path.rstrip("/") or "/"
+    if path.startswith("/api/"):
+        path = path[4:]
+    elif path == "/api":
+        path = "/"
+    q = dict(query or {})
+    role: str | None = None
+    facility_id: str | None = None
+    try:
+        token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else None
+        session = service.get_session(token)
+        if session:
+            role = session["role"]
+            facility_id = session.get("facility_id")
+        if path == "/driver/me":
+            if method != "GET":
+                raise ApiError(405, "method not allowed")
+            status, payload = service.driver_me(session)
+        else:
+            if session:
+                if role == "DRIVER" and (
+                    path.startswith(("/activity", "/docks", "/escalations", "/uat", "/facilities", "/threads"))
+                    or re.match(r"^/appointments/[^/]+/(start-loading|release-bay|no-show)$", path)
+                ):
+                    raise ApiError(403, "driver cannot access manager endpoint")
+                if role == "MANAGER" and (
+                    path == "/driver/me"
+                    or re.match(r"^/appointments/[^/]+/checkin$", path)
+                ):
+                    raise ApiError(403, "manager cannot access driver endpoint")
+                if role == "MANAGER" and path == "/activity" and "facility_id" not in q and "facility" not in q and facility_id:
+                    q["facility_id"] = facility_id
+            body: dict[str, Any] = {}
+            if method == "POST":
+                if isinstance(raw_body, dict):
+                    body = raw_body
+                else:
+                    body = json.loads(raw_body or b"{}")
+                    if not isinstance(body, dict):
+                        raise ApiError(400, "body must be a JSON object")
+            for verb, pattern, handler in ROUTES:
+                match = pattern.fullmatch(path)
+                if verb == method and match:
+                    status, payload = handler(service, [unquote(g) for g in match.groups()], body, q)
+                    break
+            else:
+                raise ApiError(404, f"no route {method} {raw_path}")
+    except ApiError as exc:
+        status, payload = exc.http_status, exc.body
+    except json.JSONDecodeError:
+        status, payload = 400, {"error": "invalid JSON"}
+    except DB_OPERATIONAL_ERRORS as exc:
+        status, payload = 503, {"error": str(exc)}
+    except ValueError as exc:
+        status, payload = 400, {"error": str(exc)}
+    except Exception as exc:  # never drop the connection without a JSON answer
+        status, payload = 500, {"error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        with service.lock:
+            if service.db.in_transaction:
+                service.db.execute("ROLLBACK")
+    log_http_access(
+        method,
+        path,
+        status,
+        (time.perf_counter() - t0) * 1000.0,
+        role=role,
+        facility_id=facility_id,
+        request_id=request_id,
+    )
+    return status, payload
+
+
 def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "SetuHaulService/1.0"
@@ -2009,56 +2254,18 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
 
         def _dispatch(self, method: str) -> None:
             url = urlparse(self.path)
-            path = url.path.rstrip("/") or "/"
             query = {k: v[-1] for k, v in parse_qs(url.query).items()}
-            try:
-                auth_hdr = self.headers.get("Authorization") or ""
-                token = auth_hdr[7:].strip() if auth_hdr.startswith("Bearer ") else None
-                session = service.get_session(token)
-                if path == "/driver/me":
-                    if method != "GET":
-                        raise ApiError(405, "method not allowed")
-                    status, payload = service.driver_me(session)
-                else:
-                    if session:
-                        role = session["role"]
-                        if role == "DRIVER" and (
-                            path.startswith(("/activity", "/docks", "/escalations", "/uat", "/facilities", "/threads"))
-                            or re.match(r"^/appointments/[^/]+/(start-loading|release-bay|no-show)$", path)
-                        ):
-                            raise ApiError(403, "driver cannot access manager endpoint")
-                        if role == "MANAGER" and (
-                            path == "/driver/me"
-                            or re.match(r"^/appointments/[^/]+/checkin$", path)
-                        ):
-                            raise ApiError(403, "manager cannot access driver endpoint")
-                        if role == "MANAGER" and path == "/activity" and "facility_id" not in query and "facility" not in query and session.get("facility_id"):
-                            query["facility_id"] = session["facility_id"]
-                    body: dict[str, Any] = {}
-                    if method == "POST":
-                        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                        body = json.loads(raw or b"{}")
-                        if not isinstance(body, dict):
-                            raise ApiError(400, "body must be a JSON object")
-                    for verb, pattern, handler in ROUTES:
-                        match = pattern.fullmatch(path)
-                        if verb == method and match:
-                            status, payload = handler(service, [unquote(g) for g in match.groups()], body, query)
-                            break
-                    else:
-                        raise ApiError(404, f"no route {method} {url.path}")
-            except ApiError as exc:
-                status, payload = exc.http_status, exc.body
-            except json.JSONDecodeError:
-                status, payload = 400, {"error": "invalid JSON"}
-            except (sqlite3.OperationalError, ValueError) as exc:
-                status, payload = 503 if isinstance(exc, sqlite3.OperationalError) else 400, {"error": str(exc)}
-            except Exception as exc:  # never drop the connection without a JSON answer
-                status, payload = 500, {"error": f"{type(exc).__name__}: {exc}"}
-            finally:
-                with service.lock:
-                    if service.db.in_transaction:
-                        service.db.execute("ROLLBACK")
+            raw_body = b""
+            if method == "POST":
+                raw_body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            status, payload = dispatch_api_request(
+                service,
+                method,
+                url.path,
+                query,
+                raw_body,
+                self.headers.get("Authorization") or "",
+            )
             data = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -2141,20 +2348,28 @@ def main() -> int:
     parser.add_argument("--db", default=":memory:", help="SQLite file (seeded if new); default in-memory seed")
     parser.add_argument("--live", action="store_true", help="use the NVIDIA triage agent when NVIDIA_API_KEY is set")
     args = parser.parse_args()
+    load_secret_env()
     agent = None
     if args.live:
         load_nvidia_env()
-        if os.environ.get("NVIDIA_API_KEY"):
+        if os.environ.get("USE_DECISION1", "").lower() == "true" or (
+            os.environ.get("GEMINI_API_KEY") and not os.environ.get("NVIDIA_API_KEY")
+        ):
+            agent = ask_decision1_agent
+        elif os.environ.get("NVIDIA_API_KEY"):
             agent = ask_agent
         else:
-            print("--live ignored: NVIDIA_API_KEY not set; using deterministic triage")
-    server = make_server(Service(args.db, agent=agent), args.host, args.port)
-    print(f"SetuHaul service on http://{args.host}:{server.server_port} (db={args.db}, live={agent is not None})")
+            print("--live ignored: neither GEMINI_API_KEY nor NVIDIA_API_KEY is set; using deterministic triage")
+    db_target = resolve_database_target(args.db)
+    server = make_server(Service(db_target, agent=agent), args.host, args.port)
+    safe_target = "postgresql://***" if is_postgres_dsn(db_target) else db_target
+    print(f"SetuHaul service on http://{args.host}:{server.server_port} (db={safe_target}, live={agent is not None})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        flush_langfuse()
         server.server_close()
     return 0
 

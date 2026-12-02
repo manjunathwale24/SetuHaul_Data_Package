@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>SetuHaul — Architecture &amp; Product Decisions Log</title>
+  <style>
+    :root { --bg: #F4F6F9; --text: #0F172A; --muted: #475569; --accent: #2563EB; --ok: #10B981; }
+    body { font-family: Inter, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 32px; }
+    .wrap { max-width: 960px; margin: 0 auto; }
+    h1 { font-family: 'Space Grotesk', sans-serif; margin: 0 0 6px; }
+    .sub { color: var(--muted); margin: 0 0 24px; font-size: 14px; }
+    .card { background: var(--bg); border-radius: 14px; padding: 18px 20px; margin-bottom: 16px;
+            box-shadow: 6px 6px 14px rgba(15,23,42,.08), -6px -6px 14px rgba(255,255,255,.95); }
+    .tag { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+           background: #DBEAFE; color: #1E40AF; margin-right: 8px; }
+    .tag.ok { background: #D1FAE5; color: #065F46; }
+    h3 { margin: 8px 0 6px; font-size: 16px; }
+    p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>SetuHaul — Decision Log (<code>decion.html</code>)</h1>
+    <p class="sub">Living log of architecture, UX, and agent decisions. Updated whenever new decisions are made.</p>
+
+    <div class="card">
+      <span class="tag ok">D-01</span><span class="tag">Automation</span>
+      <h3>Shift Manager Handles Escalations Only; Normal Arrivals Auto-Route</h3>
+      <p>AI dispatch handles routine ETA updates and bay holds automatically so the Shift Manager is only interrupted for exceptions and safety escalations ("Shift Manager Escalations").</p>
+    </div>
+
+    <div class="card">
+      <span class="tag ok">D-02</span><span class="tag">Security / Isolation</span>
+      <h3>Strict Bidirectional Driver vs Manager Portal Isolation</h3>
+      <p>Session Bearer tokens enforce <code>DRIVER</code> vs <code>MANAGER</code> roles on the backend (403 on cross-role APIs), 4-digit check-in PINs are masked in Manager views (<code>****</code>), and Angular separates <code>/driver</code> from <code>/dashboard</code>, <code>/uat</code>, and <code>/onboard</code>.</p>
+    </div>
+
+    <div class="card">
+      <span class="tag ok">D-03</span><span class="tag">Lifecycle</span>
+      <h3>Full Truck-to-Bay State Machine &amp; Thread Auto-Closure</h3>
+      <p>Tracked end-to-end across <code>ASSIGNED</code> → <code>CHECKED_IN</code> (PIN + occupied-bay guard) → <code>LOADING</code> → <code>READY_CHECKOUT</code> → <code>DEPARTED</code> (frees bay and auto-closes conversation thread), plus <code>NO_SHOW</code> and chat-based PIN check-in.</p>
+    </div>
+
+    <div class="card">
+      <span class="tag ok">D-04</span><span class="tag">Multi-Warehouse</span>
+      <h3>Dynamic Facility Onboarding Preserved Across UAT Wipes</h3>
+      <p>Parameterized <code>SlotEngine</code> and <code>/activity</code> by <code>facility_id</code>, added <code>GET /facilities</code> &amp; <code>POST /facilities/onboard</code>, and ensured <code>POST /uat/wipe</code> resets transactional state while keeping onboarded warehouses and docks intact.</p>
+    </div>
+
+    <div class="card">
+      <span class="tag ok">D-05</span><span class="tag">Operations</span>
+      <h3>Early Arrival Auto-Reassignment &amp; Proactive Pings (No GPS)</h3>
+      <p><code>checkin()</code> auto-checks for an earlier open bay when a driver arrives early (or queues them at gate); <code>POST /proactive/ping</code> reaches out to <code>IN_TRANSIT</code> drivers within 60 minutes of ETA.</p>
+    </div>
+
+    <div class="card">
+      <span class="tag ok">D-06</span><span class="tag">UI / UX</span>
+      <h3>Angular Migration with White Neumorphic Design &amp; Standard Calendar</h3>
+      <p>Replaced the legacy dark HTML dashboard with an Angular SPA using white neumorphic tokens (<code>#F4F6F9</code> canvas, <code>--neu-out</code>/<code>--neu-in</code>, <code>Space Grotesk</code> &amp; <code>Inter</code>), <code>trackBy</code>-stabilized 4s live polling, live delay detection, and a 3-month paginated standard calendar highlighting today in green with a date picker.</p>
+    </div>
+
+    <div class="card">
+      <span class="tag ok">D-07</span><span class="tag">UAT</span>
+      <h3>Focused UAT Harness + Manager Escalation Sync</h3>
+      <p><code>/uat</code> focuses purely on multi-driver conversation tabs, Triage Agent responses, live bay status controls, and the Manager Escalation Window (with driver-notifying Reject and bay-booking Approve).</p>
+    </div>
+
+    <div class="card">
+      <span class="tag ok">D-08</span><span class="tag">LLM Safety &amp; Tone</span>
+      <h3>Natural WhatsApp Dispatcher Replies with Hallucination Guards</h3>
+      <p><code>_humanize_reply()</code> forbids internal codes (<code>REQUESTED</code>, <code>OPTIONS</code>, <code>ESCALATED</code>, <code>CLARIFY</code>) and rejects LLM outputs that invent unseen bay numbers, unseen clock times, terse fragments, or missing option numbers; also handles Hinglish delays and "can't make it" cancellations cleanly.</p>
+    </div>
+
+    <div class="card">
+      <span class="tag ok">D-09</span><span class="tag">Escalation Actions</span>
+      <h3>Manager Escalations Always Expose Override Bays, Acknowledge &amp; Hold, and Reject</h3>
+      <p>Escalations with multi-shipment candidates resolve <code>shipment_id</code>, <code>driver_id</code>, and RULE005 override bays in <code>/activity</code> so Shift Managers can always Assign an override bay, Acknowledge &amp; Hold Safely (<code>ADVISE</code>), or Reject (notifying the driver).</p>
+    </div>
+  </div>
+</body>
+</html>

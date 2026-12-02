@@ -29,8 +29,8 @@ import { ApiService } from '../api.service';
             <p class="muted" *ngIf="!(activity.driver_chats?.[driverId] || []).length">No messages yet for {{ driverId }}.</p>
           </div>
           <div class="form-row">
-            <input class="msg-in" [(ngModel)]="text" placeholder="Type driver message (e.g. ETA 11:00)" (keyup.enter)="sendSim()" />
-            <button class="btn btn-primary" (click)="sendSim()">Send</button>
+            <input class="msg-in" [(ngModel)]="text" placeholder="Type driver message (e.g. ETA 11:00)" (keydown.enter)="$event.preventDefault(); sendSim()" />
+            <button class="btn btn-primary" [disabled]="sending" (click)="sendSim()">{{ sending ? 'Sending...' : 'Send' }}</button>
           </div>
           <div class="triage-box" *ngIf="result">
             <strong>Triage Agent Response:</strong>
@@ -55,7 +55,7 @@ import { ApiService } from '../api.service';
           <p class="muted" *ngIf="!(activity.escalations || []).length">No pending escalations.</p>
           <div class="esc-item" *ngFor="let e of (activity.escalations || [])">
             <div class="head-row">
-              <strong>{{ e.shipment_id }} ({{ e.driver_id }})</strong>
+              <strong>{{ e.shipment_id || e.candidates?.[0] || e.case_id }} ({{ e.driver_id || 'Driver' }})</strong>
               <span class="badge badge-red">{{ e.reason || 'ESCALATED' }}</span>
             </div>
             <div class="form-row" style="margin-top:8px">
@@ -63,6 +63,7 @@ import { ApiService } from '../api.service';
                       (click)="resolveEsc(e.case_id, opt.slot_id)">
                 Accept {{ opt.dock }} &#64; {{ opt.start }}
               </button>
+              <button class="btn btn-warning btn-xs" (click)="ackEsc(e.case_id)">Acknowledge &amp; Hold</button>
               <button class="btn btn-secondary btn-xs" (click)="rejectEsc(e.case_id)">Reject</button>
             </div>
           </div>
@@ -94,6 +95,7 @@ export class UatComponent implements OnInit {
   drivers = ['DRV001', 'DRV002', 'DRV003', 'DRV006'];
   driverId = 'DRV001';
   text = '';
+  sending = false;
   result: any = null;
   activity: any = null;
 
@@ -118,11 +120,18 @@ export class UatComponent implements OnInit {
   }
 
   sendSim(): void {
-    if (!this.text.trim()) return;
+    const msg = this.text.trim();
+    if (this.sending || !msg) return;
+    this.sending = true;
+    this.text = '';
     this.api.postMessage({
       external_id: `uat-${Date.now()}`, sender: this.driverId,
-      thread_id: `${this.driverId}-uat`, now: this.liveNow(), text: this.text,
-    }).subscribe((res) => { this.result = res; this.text = ''; this.refresh(); });
+      thread_id: `${this.driverId}-uat`, now: this.liveNow(), text: msg,
+    }).subscribe({
+      next: (res) => { this.result = res; this.refresh(); },
+      error: () => { this.sending = false; },
+      complete: () => { this.sending = false; },
+    });
   }
 
   startLoading(aptId: string): void {
@@ -143,6 +152,10 @@ export class UatComponent implements OnInit {
 
   resolveEsc(caseId: string, slotId: string): void {
     this.api.resolveEscalation(caseId, { action: 'APPROVE', slot_id: slotId, now: this.liveNow() }).subscribe(() => this.refresh());
+  }
+
+  ackEsc(caseId: string): void {
+    this.api.resolveEscalation(caseId, { action: 'ADVISE', now: this.liveNow() }).subscribe(() => this.refresh());
   }
 
   rejectEsc(caseId: string): void {

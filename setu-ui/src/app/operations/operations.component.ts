@@ -12,7 +12,7 @@ import { ApiService } from '../api.service';
       <div class="kpi-row">
         <div class="card kpi"><span class="kpi-label">Inbound</span><strong class="kpi-val">{{ data.counts?.inbound || 0 }}</strong></div>
         <div class="card kpi"><span class="kpi-label">At Gate</span><strong class="kpi-val">{{ data.counts?.at_gate || 0 }}</strong></div>
-        <div class="card kpi"><span class="kpi-label">Booked</span><strong class="kpi-val">{{ data.counts?.booked || 0 }}</strong></div>
+        <div class="card kpi"><span class="kpi-label">Booked / Pending</span><strong class="kpi-val">{{ data.counts?.booked || 0 }} / {{ data.counts?.pending || 0 }}</strong></div>
         <div class="card kpi"><span class="kpi-label">Alerts</span><strong class="kpi-val err">{{ data.counts?.alerts || 0 }}</strong></div>
       </div>
 
@@ -24,9 +24,9 @@ import { ApiService } from '../api.service';
             <span class="badge badge-amber">{{ (data.escalations || []).length }} Pending</span>
           </div>
           <p class="muted" *ngIf="!(data.escalations || []).length">All normal arrivals are auto-assigned by AI. Zero escalations pending.</p>
-          <div class="esc-item" *ngFor="let e of data.escalations">
+          <div class="esc-item" *ngFor="let e of data.escalations; trackBy: trackCase">
             <div class="esc-top">
-              <strong>{{ e.shipment_id }} ({{ e.driver_id }})</strong>
+              <strong>{{ e.shipment_id || e.candidates?.[0] || e.case_id }} ({{ e.driver_id || 'Driver' }})</strong>
               <span class="badge badge-red">{{ e.reason || 'ESCALATED' }}</span>
             </div>
             <p class="muted">{{ e.summary || e.message }}</p>
@@ -35,6 +35,7 @@ import { ApiService } from '../api.service';
                       (click)="resolveEsc(e.case_id, opt.slot_id)">
                 Assign {{ opt.dock }} &#64; {{ opt.start }}
               </button>
+              <button class="btn btn-warning" (click)="ackEsc(e.case_id)">Acknowledge &amp; Hold</button>
               <button class="btn btn-secondary" (click)="rejectEsc(e.case_id)">Reject</button>
             </div>
           </div>
@@ -74,7 +75,7 @@ import { ApiService } from '../api.service';
           <span class="badge badge-green">LIVE · {{ todayDate }} {{ liveClock }}</span>
         </div>
         <div class="bay-grid">
-          <div class="bay-card" *ngFor="let dock of (data.docks || [])">
+          <div class="bay-card" *ngFor="let dock of (data.docks || []); trackBy: trackDock">
             <div class="bay-top">
               <strong>{{ dock.dock }}</strong>
               <span class="badge badge-blue">{{ dock.type }}</span>
@@ -100,7 +101,7 @@ import { ApiService } from '../api.service';
             </tr>
           </thead>
           <tbody>
-            <tr *ngFor="let sh of data.shipments">
+            <tr *ngFor="let sh of data.shipments; trackBy: trackShp">
               <td><strong>{{ sh.shipment_id }}</strong></td>
               <td>{{ sh.driver_id }}</td>
               <td>{{ sh.dock_code || '—' }} {{ sh.slot_start || '' }}<span *ngIf="sh.slot_end">–{{ sh.slot_end }}</span></td>
@@ -109,6 +110,8 @@ import { ApiService } from '../api.service';
                 <span class="badge badge-red" *ngIf="isDelayed(sh)" style="margin-left:6px">DELAYED</span>
               </td>
               <td class="act-cell">
+                <button class="btn btn-success btn-xs" *ngIf="sh.hold_group" (click)="confirmHold(sh.hold_group)">Confirm</button>
+                <button class="btn btn-secondary btn-xs" *ngIf="sh.hold_group" (click)="releaseHold(sh.hold_group)">Release</button>
                 <button class="btn btn-primary btn-xs" *ngIf="sh.appointment_id && sh.lifecycle_stage==='CHECKED_IN'"
                         (click)="startLoading(sh.appointment_id)">Start Filling</button>
                 <button class="btn btn-success btn-xs" *ngIf="sh.appointment_id && sh.lifecycle_stage==='LOADING'"
@@ -202,19 +205,38 @@ export class OperationsComponent implements OnInit, OnDestroy {
   threadFilter: 'active' | 'closed' = 'active';
   private timer: any;
   private clockTimer: any;
+  private onVisibilityChange = (): void => {
+    if (typeof document !== 'undefined' && !document.hidden) {
+      this.refresh();
+    }
+  };
 
   constructor(private api: ApiService) {}
 
   ngOnInit(): void {
     this.ensureManagerSession();
     this.refresh();
-    this.timer = setInterval(() => this.refresh(), 2000);
+    this.timer = setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        this.refresh();
+      }
+    }, 4000);
     this.clockTimer = setInterval(() => (this.liveClock = new Date().toTimeString().slice(0, 8)), 1000);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
   }
+
+  trackShp(_: number, s: any): string { return s.shipment_id; }
+  trackDock(_: number, d: any): string { return d.dock; }
+  trackCase(_: number, e: any): string { return e.case_id; }
 
   ngOnDestroy(): void {
     if (this.timer) clearInterval(this.timer);
     if (this.clockTimer) clearInterval(this.clockTimer);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
   }
 
   liveNow(): string {
@@ -252,6 +274,7 @@ export class OperationsComponent implements OnInit, OnDestroy {
     if (st === 'FREE' || st === 'OPEN') return 'badge-green';
     if (st === 'BLOCKED') return 'badge-red';
     if (st === 'BOOKED' || st === 'WIP') return 'badge-blue';
+    if (st === 'REQUESTED' || st === 'HELD') return 'badge-amber';
     return 'badge-gray';
   }
 
@@ -267,6 +290,18 @@ export class OperationsComponent implements OnInit, OnDestroy {
 
   resolveEsc(caseId: string, slotId: string): void {
     this.api.resolveEscalation(caseId, { action: 'APPROVE', slot_id: slotId, now: '10:30' }).subscribe(() => this.refresh());
+  }
+
+  confirmHold(groupKey: string): void {
+    this.api.confirmHold(groupKey, this.liveNow()).subscribe(() => this.refresh());
+  }
+
+  releaseHold(groupKey: string): void {
+    this.api.releaseHold(groupKey, this.liveNow()).subscribe(() => this.refresh());
+  }
+
+  ackEsc(caseId: string): void {
+    this.api.resolveEscalation(caseId, { action: 'ADVISE', now: this.liveNow() }).subscribe(() => this.refresh());
   }
 
   rejectEsc(caseId: string): void {

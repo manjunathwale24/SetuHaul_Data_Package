@@ -253,20 +253,44 @@ def ask_agent(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
     if role not in SYSTEM_PROMPTS:
         raise NVIDIAClientError(f"Unknown agent role: {role}")
 
+    model_id = os.environ.get("NVIDIA_MODEL_ID", DEFAULT_MODEL)
+    messages = [
+        {"role": "system", "content": f"{SYSTEM_PROMPTS[role]}\n\n{OUTPUT_INSTRUCTIONS}"},
+        {"role": "user", "content": json.dumps(scenario)},
+    ]
     payload = {
-        "model": os.environ.get("NVIDIA_MODEL_ID", DEFAULT_MODEL),
-        "messages": [
-            {"role": "system", "content": f"{SYSTEM_PROMPTS[role]}\n\n{OUTPUT_INSTRUCTIONS}"},
-            {"role": "user", "content": json.dumps(scenario)},
-        ],
+        "model": model_id,
+        "messages": messages,
         "temperature": 0.0,
         "max_tokens": 4096,
         "response_format": {"type": "json_object"},
     }
 
+    t0 = time.perf_counter()
     resp = _post(payload, timeout=float(os.environ.get("NVIDIA_TIMEOUT", "10.0")))
+    latency_ms = (time.perf_counter() - t0) * 1000.0
     content = _extract_choice_text(resp)
-    return parse_agent_response(content)
+    parsed = parse_agent_response(content)
+    usage = resp.get("usage") or {}
+    try:
+        from observability.telemetry import record_decision_trace
+
+        record_decision_trace(
+            name=f"classify-{role.value.replace('_', '-')}",
+            model=model_id,
+            input_payload=messages,
+            output_payload={"role": "assistant", "content": parsed},
+            latency_ms=latency_ms,
+            usage_details={
+                "input": int(usage.get("prompt_tokens") or 0),
+                "output": int(usage.get("completion_tokens") or 0),
+            },
+            model_parameters={"temperature": 0.0, "max_tokens": 4096},
+            metadata={"role": role.value},
+        )
+    except Exception:
+        pass
+    return parsed
 
 
 def chat_text(
@@ -278,17 +302,40 @@ def chat_text(
     timeout: float = 30.0,
 ) -> str:
     """Send a free-text chat completion request and return the assistant text."""
+    model_id = os.environ.get("NVIDIA_MODEL_ID", DEFAULT_MODEL)
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
     payload = {
-        "model": os.environ.get("NVIDIA_MODEL_ID", DEFAULT_MODEL),
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
+        "model": model_id,
+        "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    t0 = time.perf_counter()
     resp = _post(payload, timeout=timeout)
-    return _extract_choice_text(resp).strip()
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    text = _extract_choice_text(resp).strip()
+    usage = resp.get("usage") or {}
+    try:
+        from observability.telemetry import record_decision_trace
+
+        record_decision_trace(
+            name="generate-dispatcher-reply",
+            model=model_id,
+            input_payload=messages,
+            output_payload={"role": "assistant", "content": text},
+            latency_ms=latency_ms,
+            usage_details={
+                "input": int(usage.get("prompt_tokens") or 0),
+                "output": int(usage.get("completion_tokens") or 0),
+            },
+            model_parameters={"temperature": temperature, "max_tokens": max_tokens},
+        )
+    except Exception:
+        pass
+    return text
 
 
 def _fast_decide(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:

@@ -1,0 +1,30 @@
+[project]
+name = "SetuHaul Enterprise Yard & Dock Operations"
+updated_at = "2026-12-02T00:28:39+05:30"
+live_url = "http://127.0.0.1:8080"
+git_commits = ["ddcb43c", "acd8664"]
+
+[completed.backend]
+lifecycle = "ASSIGNED (4-digit PIN) -> CHECKED_IN -> LOADING -> READY_CHECKOUT -> DEPARTED (plus NO_SHOW & early arrival auto-reassignment)"
+role_isolation = "Bearer session tokens enforcing strict DRIVER vs MANAGER route isolation (/driver/login, /manager/login, /driver/me, 403 cross-role guards, masked PINs in /activity)"
+multi_warehouse = "GET /facilities, POST /facilities/onboard, facility-scoped activity and /uat/wipe preservation"
+proactive_no_gps = "POST /proactive/ping scans IN_TRANSIT shipments within 60m of ETA"
+escalation_handling = "approve / approve_exception assigns override slot; REJECT records ESCALATION_REJECTED and notifies driver chat; safety escalations persist driver_id + shipment_id"
+human_whatsapp_replies = "_humanize_reply rejects hallucinations, system codes (REQUESTED/OPTIONS/ESCALATED/CLARIFY), and handles Hinglish delays & cannot-make-it messages"
+calendar_api = "GET /calendar?months=3 returns 90 days of shipment & slot utilization starting from current month"
+
+[completed.frontend]
+framework = "Angular production bundle served from SetuHaul_Data_Package/setu-ui/dist/setu-ui/browser/"
+design = "White neumorphic theme (#F4F6F9 canvas, --neu-out raised cards/buttons, --neu-in recessed inputs, Space Grotesk & Inter)"
+manager_portal = "/dashboard (and /), /uat, /onboard — Shift Manager Escalations, Dock Bays D1-D6, Active Yard & Dock Shipments with Confirm/Release/Lifecycle controls, Unified Driver Communication Window, 3-month paginated calendar with green today highlight & date picker, 4s polling with trackBy"
+driver_portal = "/driver — isolated Driver Sign In, Assigned Bay & private 4-digit PIN, Check In / Check Out & Leave, Dispatch Assistant chat"
+
+[verified]
+e2e_suite = "scripts/run_e2e.py --isolated: 8/8 scenarios passed"
+enterprise_tdd = "test_safety_escalation_shows_driver_and_reject_notifies_driver: OK (RED -> GREEN)"
+angular_build = "npm run build in setu-ui/: 0 errors"
+chrome_checks = "Operations (/dashboard), /uat, /onboard, /driver login (DRV001), human UAT/Manager scenarios, and Confirm action verified with 0 console errors"
+live_llm_batch = "10 live NVIDIA LLM conversations verified (Hinglish, can't-make-it, early arrival, bay hold, safety escalation)"
+
+[pending]
+uncommitted_changes = "Latest fixes after acd8664 (UI enter-debounce, live reply guard, activity holds sync, trackBy, TDD escalation reject fix, and progress.tml) are ready to commit"

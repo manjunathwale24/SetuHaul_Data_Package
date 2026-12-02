@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>SetuHaul — System Specification</title>
+  <style>
+    :root { --bg: #F4F6F9; --text: #0F172A; --muted: #475569; --accent: #2563EB; }
+    body { font-family: Inter, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 32px; }
+    .wrap { max-width: 960px; margin: 0 auto; }
+    h1, h2 { font-family: 'Space Grotesk', sans-serif; }
+    .sub { color: var(--muted); margin: 0 0 24px; font-size: 14px; }
+    .card { background: var(--bg); border-radius: 14px; padding: 18px 20px; margin-bottom: 16px;
+            box-shadow: 6px 6px 14px rgba(15,23,42,.08), -6px -6px 14px rgba(255,255,255,.95); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #E2E8F0; }
+    code { background: #E2E8F0; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>SetuHaul — Technical &amp; Functional Specification</h1>
+    <p class="sub">Enterprise Yard &amp; Dock Operations Platform · White Neumorphic Angular UI + Python SQLite/SlotEngine Backend</p>
+
+    <div class="card">
+      <h2>1. Portals &amp; Role Isolation</h2>
+      <table>
+        <tr><th>Portal</th><th>Routes</th><th>Auth Role</th><th>Capabilities</th></tr>
+        <tr>
+          <td><strong>Manager Portal</strong></td>
+          <td><code>/</code>, <code>/dashboard</code>, <code>/uat</code>, <code>/onboard</code></td>
+          <td><code>MANAGER</code></td>
+          <td>Operations KPIs, Shift Manager Escalations, Dock Bays <code>D1–Dn</code>, Active Shipments &amp; Holds (<code>Confirm</code>/<code>Release</code>/Lifecycle), Driver Communication Window (<code>Active</code>/<code>Closed</code>), 3-Month Calendar, UAT Harness, Warehouse Onboarding.</td>
+        </tr>
+        <tr>
+          <td><strong>Driver Portal</strong></td>
+          <td><code>/driver</code></td>
+          <td><code>DRIVER</code></td>
+          <td>Driver Sign In (<code>DRV001</code>–<code>DRV006</code>), Assigned Bay &amp; Private 4-digit Check-in PIN, Check In / Check Out &amp; Leave, Dispatch Assistant Chat. Zero Manager/UAT UI exposed.</td>
+        </tr>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>2. Truck-to-Bay Lifecycle</h2>
+      <p><code>Outside / En Route</code> → <code>ASSIGNED</code> (4-digit private <code>checkin_code</code>) → <code>CHECKED_IN</code> (PIN verified + occupied-bay guard + early-arrival auto-reassignment) → <code>LOADING</code> → <code>READY_CHECKOUT</code> → <code>DEPARTED</code> (slot freed, conversation thread auto-closed).</p>
+      <p>Also supports <code>HOLD_REQUESTED</code> (awaiting warehouse confirmation), <code>NO_SHOW</code>, and <code>force</code> manager checkout.</p>
+    </div>
+
+    <div class="card">
+      <h2>3. Core Backend Endpoints (<code>service.py</code>)</h2>
+      <table>
+        <tr><th>Method &amp; Path</th><th>Role / Purpose</th></tr>
+        <tr><td><code>POST /driver/login</code>, <code>POST /manager/login</code>, <code>GET /driver/me</code></td><td>Session token auth &amp; isolated driver trip state</td></tr>
+        <tr><td><code>GET /activity?now=HH:MM&amp;facility_id=...</code></td><td>Live docks, slots, shipments, holds, escalations, masked chats, threads, counts</td></tr>
+        <tr><td><code>GET /calendar?months=3&amp;facility_id=...</code></td><td>3-month daily shipments &amp; booked/held slot counts</td></tr>
+        <tr><td><code>POST /messages</code></td><td>AI triage + deterministic slot options / safety escalation / chat PIN check-in / Hinglish &amp; early arrival</td></tr>
+        <tr><td><code>POST /holds/{group_key}/confirm|release</code></td><td>Confirm held slot to appointment or release hold</td></tr>
+        <tr><td><code>POST /appointments/{id}/checkin|start-loading|release-bay|checkout|no-show</code></td><td>Dock &amp; gate lifecycle transitions</td></tr>
+        <tr><td><code>POST /escalations/{case_id}/resolve</code></td><td><code>approve</code> / <code>approve_exception</code> (assign override bay) or <code>REJECT</code> (notify driver &amp; close)</td></tr>
+        <tr><td><code>GET /facilities</code>, <code>POST /facilities/onboard</code>, <code>POST /uat/wipe</code></td><td>Multi-warehouse onboarding preserved across UAT resets</td></tr>
+        <tr><td><code>POST /proactive/ping</code></td><td>Proactive no-GPS ETA check-in for <code>IN_TRANSIT</code> trucks within 60 minutes</td></tr>
+      </table>
+    </div>
+  </div>
+</body>
+</html>

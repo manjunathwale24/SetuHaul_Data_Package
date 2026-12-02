@@ -159,16 +159,17 @@ class EnterpriseLifecycleTests(unittest.TestCase):
         fc_c, fc = self.call("POST", f"/appointments/{apt_id}/checkout", {"now": "15:35", "force": True}, token=mgr_tok)
         self.assertEqual((fc_c, fc["stage"]), (200, "DEPARTED"))
 
-        # Test No-Show release on a new assignment
+        # Test No-Show release on a new assignment (use DRV002 since DRV001 completed SHP1017)
         self.call("POST", "/uat/wipe", {"now": "15:40"}, token=mgr_tok)
+        drv2_tok = self.login_driver("DRV002")
         self.call("POST", "/messages", {
-            "external_id": "ns-1", "sender": "DRV001", "thread_id": "DRV001-ns",
+            "external_id": "ns-1", "sender": "DRV002", "thread_id": "DRV002-ns",
             "now": "15:41", "text": "ETA 16:30",
-        }, token=drv_tok)
+        }, token=drv2_tok)
         _, a2 = self.call("POST", "/messages", {
-            "external_id": "ns-2", "sender": "DRV001", "thread_id": "DRV001-ns",
+            "external_id": "ns-2", "sender": "DRV002", "thread_id": "DRV002-ns",
             "now": "15:42", "text": "1", "auto_confirm": True,
-        }, token=drv_tok)
+        }, token=drv2_tok)
         ns_c, ns = self.call("POST", f"/appointments/{a2['appointment_id']}/no-show", {"now": "17:45"}, token=mgr_tok)
         self.assertEqual((ns_c, ns["status"]), (200, "NO_SHOW"))
 
@@ -219,6 +220,38 @@ class EnterpriseLifecycleTests(unittest.TestCase):
         c_fac, flist = self.call("GET", "/facilities", token=mgr_tok)
         self.assertEqual(c_fac, 200)
         self.assertIn("FAC-PUN-01", {f["facility_id"] for f in flist["facilities"]})
+
+    def test_safety_escalation_shows_driver_and_reject_notifies_driver(self):
+        mgr_tok = self.login_manager()
+        c_msg, esc_resp = self.call("POST", "/messages", {
+            "external_id": "esc-drv3-1",
+            "sender": "DRV003",
+            "thread_id": "DRV003-t1",
+            "now": "10:30",
+            "text": "Brake failure near gate, need urgent dock",
+        })
+        self.assertEqual(c_msg, 200)
+        case_id = esc_resp["escalation"]["case_id"]
+
+        # Escalation in /activity must include driver_id (so UI never renders "()") and override options
+        c_act, act = self.call("GET", "/activity?now=10:30", token=mgr_tok)
+        self.assertEqual(c_act, 200)
+        esc = next((e for e in act["escalations"] if e["case_id"] == case_id), None)
+        self.assertIsNotNone(esc)
+        self.assertEqual(esc.get("driver_id"), "DRV003")
+        self.assertTrue(len(esc.get("override_options") or []) > 0, esc)
+
+        # Reject must clear escalation and log rejection to DRV003's chat
+        c_rej, rej = self.call("POST", f"/escalations/{case_id}/resolve", {
+            "action": "REJECT", "now": "10:35",
+        }, token=mgr_tok)
+        self.assertEqual((c_rej, rej["status"], rej.get("action")), (200, "RESOLVED", "REJECT"))
+
+        c_act2, act2 = self.call("GET", "/activity?now=10:35", token=mgr_tok)
+        self.assertEqual(c_act2, 200)
+        self.assertFalse(any(e["case_id"] == case_id for e in act2["escalations"]))
+        drv3_msgs = [m["text"] for m in act2["driver_chats"]["DRV003"]]
+        self.assertTrue(any("reject" in t.lower() or "declined" in t.lower() for t in drv3_msgs), drv3_msgs)
 
 
 if __name__ == "__main__":

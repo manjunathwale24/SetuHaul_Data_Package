@@ -17,6 +17,12 @@ import threading
 from typing import Any
 from uuid import uuid4
 
+from db.adapter import (
+    DB_INTEGRITY_ERRORS,
+    is_postgres_dsn,
+    open_database,
+    seed_postgres_if_empty,
+)
 from guards import to_minutes
 from workflow_simulation import DEFAULT_SEED, apply_view_fixes
 
@@ -85,10 +91,11 @@ class SlotCheck:
 
 class SlotEngine:
     def __init__(self, db_path: str = ":memory:", seed_path: Path = DEFAULT_SEED, *, seed: bool = True):
-        self.db = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False, timeout=10)
-        self.db.row_factory = sqlite3.Row
+        self.db = open_database(db_path)
         self.db.create_function("to_minutes", 1, to_minutes, deterministic=True)
-        if seed:
+        if is_postgres_dsn(db_path):
+            seed_postgres_if_empty(self.db, seed_path)
+        elif seed:
             self.db.executescript(seed_path.read_text(encoding="utf-8"))
             apply_view_fixes(self.db)
         self.db.executescript(HOLDS_SCHEMA)
@@ -284,7 +291,7 @@ class SlotEngine:
                     " VALUES (?,?,?,?,?,?)", (slot_id, shipment_id, group, "HELD", now, now + ttl))
             self.db.execute("COMMIT")
             return True, group
-        except sqlite3.IntegrityError as exc:
+        except DB_INTEGRITY_ERRORS as exc:
             self.db.execute("ROLLBACK")
             return False, f"constraint rejected hold: {exc}"
 
@@ -544,7 +551,7 @@ class SlotEngine:
                 (shipment_id,))
             self.db.execute("COMMIT")
             return True, new_id
-        except sqlite3.IntegrityError as exc:
+        except DB_INTEGRITY_ERRORS as exc:
             self.db.execute("ROLLBACK")
             return False, f"constraint rejected override: {exc}"
 
@@ -579,7 +586,7 @@ class SlotEngine:
                 return False, "hold changed while confirmation was being processed"
             self.db.execute("COMMIT")
             return True, new_id
-        except sqlite3.IntegrityError as exc:
+        except DB_INTEGRITY_ERRORS as exc:
             self.db.execute("ROLLBACK")
             return False, f"constraint rejected confirmation: {exc}"
 

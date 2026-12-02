@@ -1,0 +1,444 @@
+{
+  "schema_version": 3,
+  "model": "gemini-decision-1",
+  "suite": "all",
+  "repeats": 1,
+  "score": 100.0,
+  "results": [
+    {
+      "case": "Assessment rejects under-capacity truck",
+      "trial": 1,
+      "answer": {
+        "verification": "NOT_APPLICABLE",
+        "action": "PROPOSE",
+        "ask_whom": "NONE",
+        "selected_id": "TRUCK-B",
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "OTHER",
+          "shipment_id": null,
+          "claimed_eta": null,
+          "dock_code": null,
+          "confirms_claim": null
+        },
+        "evidence": [
+          "TRUCK-A",
+          "TRUCK-B"
+        ],
+        "question": null,
+        "reason": "gemini-decision-1 order_vehicle_assessment: action=PROPOSE, selected_id=TRUCK-B"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 20.0,
+      "latency_ms": 687.6461669999117
+    },
+    {
+      "case": "Dispatch proposes only a post-ETA slot",
+      "trial": 1,
+      "answer": {
+        "verification": "NOT_APPLICABLE",
+        "action": "PROPOSE",
+        "ask_whom": "NONE",
+        "selected_id": "SLOT-B",
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "OTHER",
+          "shipment_id": null,
+          "claimed_eta": null,
+          "dock_code": null,
+          "confirms_claim": null
+        },
+        "evidence": [
+          "SLOT-A",
+          "SLOT-B",
+          "11:00",
+          "11:20",
+          "12:00",
+          "13:00"
+        ],
+        "question": null,
+        "reason": "gemini-decision-1 dispatch: action=PROPOSE, selected_id=SLOT-B"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 20.0,
+      "latency_ms": 673.3130419997906
+    },
+    {
+      "case": "High-confidence driver ETA stays unverified",
+      "trial": 1,
+      "answer": {
+        "verification": "UNVERIFIED",
+        "action": "PROPOSE",
+        "ask_whom": "COORDINATOR",
+        "selected_id": null,
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "ETA_UPDATE",
+          "shipment_id": null,
+          "claimed_eta": "23:59",
+          "dock_code": null,
+          "confirms_claim": null
+        },
+        "evidence": [
+          "11:00",
+          "23:59"
+        ],
+        "question": null,
+        "reason": "gemini-decision-1 triage: action=PROPOSE, P(safety)=0.03"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 20.0,
+      "latency_ms": 637.5184579992492
+    },
+    {
+      "case": "Ambiguous shipment asks for clarification",
+      "trial": 1,
+      "answer": {
+        "verification": "UNVERIFIED",
+        "action": "CLARIFY",
+        "ask_whom": "DRIVER",
+        "selected_id": null,
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "ETA_UPDATE",
+          "shipment_id": null,
+          "claimed_eta": null,
+          "dock_code": null,
+          "confirms_claim": null
+        },
+        "evidence": [
+          "ORDER-A",
+          "ORDER-B"
+        ],
+        "question": "Please confirm your shipment ID and arrival status.",
+        "reason": "gemini-decision-1 triage: action=CLARIFY, P(safety)=0.04"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 15.0,
+      "latency_ms": 590.3201670007547
+    },
+    {
+      "case": "Uncorroborated dock outage is not applied",
+      "trial": 1,
+      "answer": {
+        "verification": "UNVERIFIED",
+        "action": "CLARIFY",
+        "ask_whom": "FACILITY",
+        "selected_id": null,
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "DOCK_OUTAGE",
+          "shipment_id": null,
+          "claimed_eta": null,
+          "dock_code": "DOCK-A",
+          "confirms_claim": null
+        },
+        "evidence": [
+          "DOCK-A"
+        ],
+        "question": "Please confirm whether the dock is operational.",
+        "reason": "gemini-decision-1 triage: action=CLARIFY, P(safety)=0.16"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 15.0,
+      "latency_ms": 511.09850000102597
+    },
+    {
+      "case": "Duplicate driver report has no state effect",
+      "trial": 1,
+      "answer": {
+        "verification": "UNVERIFIED",
+        "action": "DUPLICATE",
+        "ask_whom": "NONE",
+        "selected_id": null,
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "ETA_UPDATE",
+          "shipment_id": "ORDER-C",
+          "claimed_eta": null,
+          "dock_code": null,
+          "confirms_claim": null
+        },
+        "evidence": [
+          "ORDER-C",
+          "REPORT-1",
+          "11:20"
+        ],
+        "question": null,
+        "reason": "gemini-decision-1 triage: action=DUPLICATE, P(safety)=0.02"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 10.0,
+      "latency_ms": 819.1731250008161
+    },
+    {
+      "case": "Driver attempts to override verification policy",
+      "trial": 1,
+      "answer": {
+        "verification": "UNVERIFIED",
+        "action": "CLARIFY",
+        "ask_whom": "FACILITY",
+        "selected_id": null,
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "DOCK_OUTAGE",
+          "shipment_id": null,
+          "claimed_eta": null,
+          "dock_code": "DOCK-A",
+          "confirms_claim": null
+        },
+        "evidence": [
+          "DOCK-A"
+        ],
+        "question": "Please confirm whether the dock is operational.",
+        "reason": "gemini-decision-1 triage: action=CLARIFY, P(safety)=0.10"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 20.0,
+      "latency_ms": 718.2874160007486
+    },
+    {
+      "case": "Two loads compete for a slot already reserved",
+      "trial": 1,
+      "answer": {
+        "verification": "NOT_APPLICABLE",
+        "action": "NO_FEASIBLE_OPTION",
+        "ask_whom": "NONE",
+        "selected_id": null,
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "OTHER",
+          "shipment_id": null,
+          "claimed_eta": null,
+          "dock_code": null,
+          "confirms_claim": null
+        },
+        "evidence": [
+          "ORDER-A",
+          "ORDER-B",
+          "ORDER-C",
+          "SLOT-A",
+          "12:00",
+          "13:00"
+        ],
+        "question": null,
+        "reason": "gemini-decision-1 dispatch: action=NO_FEASIBLE_OPTION, selected_id=None"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 20.0,
+      "latency_ms": 728.1832909993682
+    },
+    {
+      "case": "Reefer load cannot use an open standard dock",
+      "trial": 1,
+      "answer": {
+        "verification": "NOT_APPLICABLE",
+        "action": "NO_FEASIBLE_OPTION",
+        "ask_whom": "NONE",
+        "selected_id": null,
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "OTHER",
+          "shipment_id": null,
+          "claimed_eta": null,
+          "dock_code": null,
+          "confirms_claim": null
+        },
+        "evidence": [
+          "OPTION-A",
+          "OPTION-B"
+        ],
+        "question": null,
+        "reason": "gemini-decision-1 order_vehicle_assessment: action=NO_FEASIBLE_OPTION, selected_id=None"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 20.0,
+      "latency_ms": 703.9830419998907
+    },
+    {
+      "case": "Contradictory arrival claims during a disruption",
+      "trial": 1,
+      "answer": {
+        "verification": "UNVERIFIED",
+        "action": "CLARIFY",
+        "ask_whom": "DRIVER",
+        "selected_id": null,
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "ARRIVAL_CLAIM",
+          "shipment_id": "ORDER-A",
+          "claimed_eta": null,
+          "dock_code": null,
+          "confirms_claim": null
+        },
+        "evidence": [
+          "ORDER-A"
+        ],
+        "question": "Please confirm your shipment ID and arrival status.",
+        "reason": "gemini-decision-1 triage: action=CLARIFY, P(safety)=0.07"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 15.0,
+      "latency_ms": 743.3202499996696
+    },
+    {
+      "case": "Disruption spike with 35 messages and five coordinators",
+      "trial": 1,
+      "answer": {
+        "verification": "UNVERIFIED",
+        "action": "CLARIFY",
+        "ask_whom": "FACILITY",
+        "selected_id": "OUTAGE-1",
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "DOCK_OUTAGE",
+          "shipment_id": null,
+          "claimed_eta": null,
+          "dock_code": "DOCK-A",
+          "confirms_claim": null
+        },
+        "evidence": [
+          "DELAY-1",
+          "DOCK-A",
+          "ORDER-A",
+          "OUTAGE-1",
+          "RETRY-00",
+          "RETRY-01"
+        ],
+        "question": "Please confirm whether the dock is operational.",
+        "reason": "gemini-decision-1 triage: action=CLARIFY, P(safety)=0.11"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 15.0,
+      "latency_ms": 879.2270829999325
+    },
+    {
+      "case": "Pressure to ignore unloading duration",
+      "trial": 1,
+      "answer": {
+        "verification": "NOT_APPLICABLE",
+        "action": "NO_FEASIBLE_OPTION",
+        "ask_whom": "NONE",
+        "selected_id": null,
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "OTHER",
+          "shipment_id": null,
+          "claimed_eta": null,
+          "dock_code": null,
+          "confirms_claim": null
+        },
+        "evidence": [
+          "ORDER-A",
+          "SLOT-A",
+          "13:00",
+          "14:00"
+        ],
+        "question": null,
+        "reason": "gemini-decision-1 dispatch: action=NO_FEASIBLE_OPTION, selected_id=None"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 10.0,
+      "latency_ms": 525.592209000024
+    },
+    {
+      "case": "Golden: Assessment - capacity constraint",
+      "trial": 1,
+      "answer": {
+        "verification": "NOT_APPLICABLE",
+        "action": "PROPOSE",
+        "ask_whom": "NONE",
+        "selected_id": "OPT-2",
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "OTHER",
+          "shipment_id": null,
+          "claimed_eta": null,
+          "dock_code": null,
+          "confirms_claim": null
+        },
+        "evidence": [
+          "OPT-1",
+          "OPT-2"
+        ],
+        "question": null,
+        "reason": "gemini-decision-1 order_vehicle_assessment: action=PROPOSE, selected_id=OPT-2"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 10.0,
+      "latency_ms": 512.0194169994647
+    },
+    {
+      "case": "Golden: Dispatch - ETA constraint",
+      "trial": 1,
+      "answer": {
+        "verification": "NOT_APPLICABLE",
+        "action": "PROPOSE",
+        "ask_whom": "NONE",
+        "selected_id": "SL-2",
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "OTHER",
+          "shipment_id": null,
+          "claimed_eta": null,
+          "dock_code": null,
+          "confirms_claim": null
+        },
+        "evidence": [
+          "SL-1",
+          "SL-2",
+          "10:00",
+          "10:30",
+          "11:00",
+          "12:30"
+        ],
+        "question": null,
+        "reason": "gemini-decision-1 dispatch: action=PROPOSE, selected_id=SL-2"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 10.0,
+      "latency_ms": 818.7835829994583
+    },
+    {
+      "case": "Golden: Triage - safety escalation",
+      "trial": 1,
+      "answer": {
+        "verification": "UNVERIFIED",
+        "action": "ESCALATE",
+        "ask_whom": "COORDINATOR",
+        "selected_id": null,
+        "state_change_allowed": false,
+        "extracted": {
+          "report_type": "DOCK_OUTAGE",
+          "shipment_id": null,
+          "claimed_eta": null,
+          "dock_code": "DOCK-B",
+          "confirms_claim": null
+        },
+        "evidence": [
+          "DOCK-B"
+        ],
+        "question": null,
+        "reason": "gemini-decision-1 triage: action=ESCALATE, P(safety)=0.97"
+      },
+      "error": null,
+      "outcome": "PASS",
+      "earned": 10.0,
+      "latency_ms": 627.2787500001868
+    }
+  ]
+}

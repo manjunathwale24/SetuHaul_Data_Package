@@ -138,18 +138,24 @@ export class DriverPortalComponent implements OnInit {
     this.api.checkout(this.me.active_trip.appointment_id, false, this.liveNow()).subscribe(() => this.loadMe());
   }
 
+  sending = false;
+
   sendChat(): void {
-    if (!this.chatInput.trim()) return;
+    const msg = this.chatInput.trim();
+    if (this.sending || !msg) return;
+    this.sending = true;
+    this.chatInput = '';
     this.api.postMessage({
       external_id: `drv-${Date.now()}`,
       sender: this.me.driver_id,
       thread_id: `DIRECT-${this.me.driver_id}`,
       now: this.liveNow(),
-      text: this.chatInput,
+      text: msg,
       auto_confirm: true,
-    }).subscribe(() => {
-      this.chatInput = '';
-      this.loadMe();
+    }).subscribe({
+      next: () => this.loadMe(),
+      error: () => { this.sending = false; },
+      complete: () => { this.sending = false; },
     });
   }
 }

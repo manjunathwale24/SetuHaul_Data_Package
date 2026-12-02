@@ -3,4 +3,11 @@
 !.env.example
 .venv/
 __pycache__/
+*.pyc
 .vercel
+infra/cdk.out/
+infra/lambda_layer/
+cdk-outputs.json
+setu-ui/node_modules/
+setu-ui/.angular/
+setu-ui/dist/
