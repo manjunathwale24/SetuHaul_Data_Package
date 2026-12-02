@@ -4,12 +4,12 @@ import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from service import Service, make_server
+from api.yard_operations_service import YardOperationsService, make_server
 
 
 class EnterpriseLifecycleTests(unittest.TestCase):
     def setUp(self):
-        self.service = Service()
+        self.service = YardOperationsService()
         self.server = make_server(self.service, port=0)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)

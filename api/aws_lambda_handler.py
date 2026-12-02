@@ -8,37 +8,37 @@ import os
 from typing import Any
 from urllib.parse import parse_qs
 
+from ai.hybrid_model_router import classify_with_gemini_decision1, load_runtime_secrets
+from ai.nvidia_nim_agents import classify_with_nvidia_agent
+from api.yard_operations_service import YardOperationsService, dispatch_api_request
 from db.adapter import resolve_database_target
-from decision_agent import ask_decision1_agent, load_secret_env
-from nvidia_agents import ask_agent
-from observability.telemetry import emit_emf, flush_langfuse
-from service import Service, dispatch_api_request
+from observability.langfuse_and_cloudwatch import emit_emf, flush_langfuse
 
-_SERVICE: Service | None = None
+_SERVICE_INSTANCE: YardOperationsService | None = None
 
 
-def get_service() -> Service:
-    """Lazy-initialize and reuse Service across warm Lambda invocations."""
-    global _SERVICE
-    if _SERVICE is None:
+def get_yard_operations_service() -> YardOperationsService:
+    """Lazy-initialize and reuse YardOperationsService across warm Lambda invocations."""
+    global _SERVICE_INSTANCE
+    if _SERVICE_INSTANCE is None:
         os.environ.setdefault("SETUHAUL_STRUCTURED_LOGS", "true")
-        load_secret_env()
+        load_runtime_secrets()
         agent = None
         if os.environ.get("GEMINI_API_KEY"):
-            agent = ask_decision1_agent
+            agent = classify_with_gemini_decision1
         elif os.environ.get("NVIDIA_API_KEY"):
-            agent = ask_agent
-        _SERVICE = Service(resolve_database_target(), agent=agent)
-    return _SERVICE
+            agent = classify_with_nvidia_agent
+        _SERVICE_INSTANCE = YardOperationsService(resolve_database_target(), agent=agent)
+    return _SERVICE_INSTANCE
 
 
-def _handle_gateway_tool(svc: Service, event: dict[str, Any]) -> dict[str, Any]:
+def handle_agentcore_gateway_tool(svc: YardOperationsService, event: dict[str, Any]) -> dict[str, Any]:
     """Execute deterministic SetuHaul tool actions invoked via Bedrock AgentCore Gateway."""
     tool = str(event.get("tool") or event.get("toolName") or "").strip()
     args = event.get("arguments") if isinstance(event.get("arguments"), dict) else event
 
     if tool == "get_facility_activity":
-        status, body = svc.activity(
+        status, body = svc.get_facility_activity(
             {"now": str(args.get("now") or "10:30"), "facility_id": str(args.get("facility_id") or "FAC-JAI-01")}
         )
     elif tool == "check_feasible_slots":
@@ -66,13 +66,13 @@ def _handle_gateway_tool(svc: Service, event: dict[str, Any]) -> dict[str, Any]:
     return {"status": status, "result": body}
 
 
-def handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
+def lambda_handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
     """Unified AWS Lambda handler for HTTP API v2 (CloudFront/APIGW) and AgentCore Gateway."""
     try:
-        svc = get_service()
+        svc = get_yard_operations_service()
         # Bedrock AgentCore Gateway MCP tool invocation
         if "tool" in event or "toolName" in event:
-            return _handle_gateway_tool(svc, event)
+            return handle_agentcore_gateway_tool(svc, event)
 
         # API Gateway HTTP API v2 / Lambda Function URL
         req_ctx = event.get("requestContext") or {}

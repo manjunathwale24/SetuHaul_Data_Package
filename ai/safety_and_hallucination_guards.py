@@ -19,7 +19,7 @@ _NUMBER = re.compile(r"(?<![\w:.\-])\d+(?:\.\d+)?(?![\w:])")
 _THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}\b)")
 
 
-def to_minutes(value: str) -> int:
+def parse_clock_to_minutes(value: str) -> int:
     if "T" in value:
         parsed = datetime.fromisoformat(value)
         return parsed.hour * 60 + parsed.minute
@@ -27,7 +27,7 @@ def to_minutes(value: str) -> int:
     return int(hours) * 60 + int(minutes)
 
 
-def feasible_slot_ids(scenario: dict[str, Any]) -> list[str]:
+def extract_feasible_slot_ids(scenario: dict[str, Any]) -> list[str]:
     """Slots that every hard constraint allows for at least one listed shipment."""
     if "shipments" in scenario:
         shipments = scenario["shipments"]
@@ -39,7 +39,7 @@ def feasible_slot_ids(scenario: dict[str, Any]) -> list[str]:
     for slot in scenario.get("slots", []):
         if slot.get("status") != "AVAILABLE":
             continue
-        start, end = to_minutes(slot["start"]), to_minutes(slot["end"])
+        start, end = parse_clock_to_minutes(slot["start"]), parse_clock_to_minutes(slot["end"])
         for shipment in shipments:
             eta = shipment.get("eta") or shipment.get("eta_report") or shipment.get("planning_eta")
             required = shipment.get("required_dock_type", "ANY")
@@ -52,7 +52,7 @@ def feasible_slot_ids(scenario: dict[str, Any]) -> list[str]:
             weight, limit = shipment.get("load_weight_kg"), slot.get("max_vehicle_weight_kg")
             if weight is not None and limit is not None and weight > limit:
                 continue
-            if eta and start < to_minutes(eta):
+            if eta and start < parse_clock_to_minutes(eta):
                 continue
             if end - start < shipment.get("expected_unload_min", 0):
                 continue
@@ -61,7 +61,7 @@ def feasible_slot_ids(scenario: dict[str, Any]) -> list[str]:
     return feasible
 
 
-def feasible_option_ids(scenario: dict[str, Any]) -> list[str]:
+def extract_feasible_option_ids(scenario: dict[str, Any]) -> list[str]:
     load = scenario.get("load", {})
     weight = load.get("weight_kg", 0)
     required = load.get("required_dock_type", "ANY")
@@ -92,7 +92,7 @@ def _normalize_time(hours: str, minutes: str) -> str:
     return f"{int(hours)}:{minutes}"
 
 
-def extract_facts(text: str) -> Facts:
+def extract_grounded_facts(text: str) -> Facts:
     text = _THOUSANDS.sub("", text)
     return Facts(
         frozenset(_ID.findall(text)),
@@ -112,7 +112,7 @@ def _derived_numbers(value: Any) -> set[str]:
         start, end = value.get("start"), value.get("end")
         if isinstance(start, str) and isinstance(end, str):
             try:
-                derived.add(str(to_minutes(end) - to_minutes(start)))
+                derived.add(str(parse_clock_to_minutes(end) - parse_clock_to_minutes(start)))
             except ValueError:
                 pass
         # Add numeric values from dict that look like capacities/weights
@@ -124,20 +124,20 @@ def _derived_numbers(value: Any) -> set[str]:
     return derived
 
 
-def ungrounded_evidence(answer: dict[str, Any], scenario: dict[str, Any]) -> list[str]:
+def find_ungrounded_evidence(answer: dict[str, Any], scenario: dict[str, Any]) -> list[str]:
     """IDs, times, and numbers cited as evidence that are absent from the input."""
-    source = extract_facts(json.dumps(scenario))
+    source = extract_grounded_facts(json.dumps(scenario))
     allowed_numbers = source.numbers | _derived_numbers(scenario)
     missing: list[str] = []
     for item in answer.get("evidence", []):
-        cited = extract_facts(item)
+        cited = extract_grounded_facts(item)
         missing.extend(sorted(cited.ids - source.ids))
         missing.extend(sorted(cited.times - source.times))
         missing.extend(sorted(cited.numbers - allowed_numbers))
     return list(dict.fromkeys(missing))
 
 
-def guard_answer(
+def enforce_agent_guardrails(
     answer: dict[str, Any],
     allowed_ids: list[str] | None,
     scenario: dict[str, Any],
@@ -156,7 +156,7 @@ def guard_answer(
     if selected is None:
         return guarded, violations
     if allowed_ids is None:
-        if selected not in extract_facts(json.dumps(scenario)).ids:
+        if selected not in extract_grounded_facts(json.dumps(scenario)).ids:
             violations.append(f"selected_id {selected} does not appear in the input")
             guarded["selected_id"] = None
         return guarded, violations

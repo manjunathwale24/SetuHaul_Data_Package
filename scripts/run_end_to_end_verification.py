@@ -203,9 +203,9 @@ def main() -> int:
     if args.isolated:
         import os
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        import service
-        svc = service.Service(":memory:")
-        srv = service.make_server(svc, "127.0.0.1", 0)
+        from api.yard_operations_service import YardOperationsService, make_server
+        svc = YardOperationsService(":memory:")
+        srv = make_server(svc, "127.0.0.1", 0)
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:

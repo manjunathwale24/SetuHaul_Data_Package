@@ -27,15 +27,15 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      - name: Run unit and enterprise lifecycle tests
+      - name: Run unit, scheduling, AI guardrails, and enterprise lifecycle tests
         run: |
-          python -m unittest tests/test_db_adapter.py tests/test_lambda_and_agentcore.py tests/test_enterprise_lifecycle.py -v
+          python -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Run isolated E2E scenarios
-        run: python scripts/run_e2e.py --isolated
+        run: python scripts/run_end_to_end_verification.py --isolated
 
       - name: Run Decision 1 offline guardrail check
-        run: python scripts/prototype_decision1.py --dry-run
+        run: python scripts/test_gemini_decision1_prototype.py --dry-run
 
       - name: Set up Node.js & build Angular SPA
         uses: actions/setup-node@v4

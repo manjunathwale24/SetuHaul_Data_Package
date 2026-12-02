@@ -6,12 +6,12 @@ import unittest
 from unittest.mock import patch
 from urllib.request import Request
 
-from nvidia_agents import (
+from ai.nvidia_nim_agents import (
     AgentRole,
     NVIDIAClientError,
-    ask_agent,
-    load_nvidia_env,
-    parse_agent_response,
+    classify_with_nvidia_agent,
+    load_nvidia_api_env,
+    parse_structured_agent_json,
 )
 
 
@@ -24,7 +24,7 @@ class NVIDIAAgentTests(unittest.TestCase):
                 'NVIDIA_MODEL_ID=file/model\n', encoding="utf-8",
             )
             with patch.dict(os.environ, {"NVIDIA_MODEL_ID": "shell/model"}, clear=True):
-                load_nvidia_env(path)
+                load_nvidia_api_env(path)
                 self.assertEqual(os.environ["NVIDIA_API_KEY"], "test-key")
                 self.assertEqual(os.environ["NVIDIA_MODEL_ID"], "shell/model")
 
@@ -36,7 +36,7 @@ class NVIDIAAgentTests(unittest.TestCase):
             )
             with patch.dict(os.environ, {}, clear=True):
                 with self.assertRaises(NVIDIAClientError) as error:
-                    load_nvidia_env(path)
+                    load_nvidia_api_env(path)
                 self.assertNotIn("secret", str(error.exception))
                 self.assertNotIn("NVIDIA_API_KEY", os.environ)
 
@@ -55,11 +55,11 @@ class NVIDIAAgentTests(unittest.TestCase):
             "question": "Which shipment do you mean?",
             "reason": "Two assignments are possible.",
         }
-        self.assertEqual(parse_agent_response(json.dumps(answer)), answer)
+        self.assertEqual(parse_structured_agent_json(json.dumps(answer)), answer)
 
     def test_parse_agent_response_rejects_non_json_output(self) -> None:
         with self.assertRaises(NVIDIAClientError):
-            parse_agent_response("I think the driver is probably late.")
+            parse_structured_agent_json("I think the driver is probably late.")
 
     def test_parse_strips_reasoning_and_fences_but_rejects_unknown_values(self) -> None:
         answer = {
@@ -69,16 +69,16 @@ class NVIDIAAgentTests(unittest.TestCase):
             "evidence": [], "question": "Is D2 down?", "reason": "Unconfirmed.",
         }
         wrapped = "<think>long reasoning</think>```json\n" + json.dumps(answer) + "\n```"
-        parsed = parse_agent_response(wrapped)
+        parsed = parse_structured_agent_json(wrapped)
         self.assertEqual(parsed["extracted"]["dock_code"], "D2")
         self.assertIsNone(parsed["extracted"]["confirms_claim"])
         with self.assertRaisesRegex(NVIDIAClientError, "ask_whom"):
-            parse_agent_response(json.dumps({**answer, "ask_whom": "MANAGER"}))
+            parse_structured_agent_json(json.dumps({**answer, "ask_whom": "MANAGER"}))
 
     def test_ask_agent_requires_key_without_making_a_request(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaisesRegex(NVIDIAClientError, "NVIDIA_API_KEY"):
-                ask_agent(AgentRole.TRIAGE, {"report": "synthetic"})
+                classify_with_nvidia_agent(AgentRole.TRIAGE, {"report": "synthetic"})
 
     def test_request_uses_synthetic_payload_and_configured_model(self) -> None:
         answer = {
@@ -122,8 +122,8 @@ class NVIDIAAgentTests(unittest.TestCase):
             },
             clear=True,
         ):
-            with patch("nvidia_agents.urlopen", fake_urlopen):
-                result = ask_agent(
+            with patch("ai.nvidia_nim_agents.urlopen", fake_urlopen):
+                result = classify_with_nvidia_agent(
                     AgentRole.TRIAGE, {"report": {"message": "synthetic"}}
                 )
 
@@ -152,12 +152,12 @@ class NVIDIAAgentTests(unittest.TestCase):
         for choice, expected in responses:
             with self.subTest(choice=choice):
                 with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}, clear=True):
-                    with patch("nvidia_agents.urlopen") as mock_open:
+                    with patch("ai.nvidia_nim_agents.urlopen") as mock_open:
                         mock_open.return_value.__enter__.return_value.read.return_value = (
                             json.dumps({"choices": [choice]}).encode()
                         )
                         with self.assertRaisesRegex(NVIDIAClientError, expected):
-                            ask_agent(AgentRole.TRIAGE, {"report": "synthetic"})
+                            classify_with_nvidia_agent(AgentRole.TRIAGE, {"report": "synthetic"})
 
 
 if __name__ == "__main__":

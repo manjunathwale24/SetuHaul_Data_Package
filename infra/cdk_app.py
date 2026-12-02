@@ -3,7 +3,7 @@
 
 import os
 import aws_cdk as cdk
-from setuhaul_stack import SetuHaulServerlessStack
+from setuhaul_serverless_stack import SetuHaulServerlessStack
 
 app = cdk.App()
 

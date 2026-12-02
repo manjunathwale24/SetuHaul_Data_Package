@@ -1,5 +1,5 @@
 {
-  "app": "python3 app.py",
+  "app": "python3 cdk_app.py",
   "watch": {
     "include": ["**"],
     "exclude": ["cdk.out", ".venv", "__pycache__"]

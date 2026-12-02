@@ -119,9 +119,9 @@ class NVIDIAClientError(RuntimeError):
     """Raised when NVIDIA configuration or response handling fails."""
 
 
-def load_nvidia_env(path: Path | None = None) -> None:
+def load_nvidia_api_env(path: Path | None = None) -> None:
     """Load literal NVIDIA settings without shell expansion or environment overrides."""
-    path = path if path is not None else Path(__file__).with_name(".env")
+    path = path if path is not None else Path(__file__).resolve().parents[1] / ".env"
     if not path.exists():
         return
     settings = {}
@@ -152,7 +152,7 @@ def _check_optional_str(value: Any, field: str) -> None:
         raise NVIDIAClientError(f"{field} must be a string or null")
 
 
-def parse_agent_response(content: str) -> dict[str, Any]:
+def parse_structured_agent_json(content: str) -> dict[str, Any]:
     try:
         result = json.loads(_clean_content(content))
     except json.JSONDecodeError as exc:
@@ -202,7 +202,7 @@ def parse_agent_response(content: str) -> dict[str, Any]:
     return result
 
 
-def _post(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+def _post_chat_completion(payload: dict[str, Any], timeout: float) -> dict[str, Any]:
     api_key = os.environ.get("NVIDIA_API_KEY")
     if not api_key:
         raise NVIDIAClientError(
@@ -248,8 +248,8 @@ def _extract_choice_text(resp: dict[str, Any]) -> str:
     return content
 
 
-def ask_agent(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
-    """Ask an NVIDIA agent for a structured JSON decision."""
+def classify_with_nvidia_agent(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
+    """Ask an NVIDIA NIM agent for a structured JSON triage or dispatch decision."""
     if role not in SYSTEM_PROMPTS:
         raise NVIDIAClientError(f"Unknown agent role: {role}")
 
@@ -267,13 +267,13 @@ def ask_agent(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
     }
 
     t0 = time.perf_counter()
-    resp = _post(payload, timeout=float(os.environ.get("NVIDIA_TIMEOUT", "10.0")))
+    resp = _post_chat_completion(payload, timeout=float(os.environ.get("NVIDIA_TIMEOUT", "10.0")))
     latency_ms = (time.perf_counter() - t0) * 1000.0
     content = _extract_choice_text(resp)
-    parsed = parse_agent_response(content)
+    parsed = parse_structured_agent_json(content)
     usage = resp.get("usage") or {}
     try:
-        from observability.telemetry import record_decision_trace
+        from observability.langfuse_and_cloudwatch import record_decision_trace
 
         record_decision_trace(
             name=f"classify-{role.value.replace('_', '-')}",
@@ -293,7 +293,7 @@ def ask_agent(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
     return parsed
 
 
-def chat_text(
+def generate_text_with_nvidia(
     system: str,
     user: str,
     *,
@@ -301,7 +301,7 @@ def chat_text(
     max_tokens: int = 1024,
     timeout: float = 30.0,
 ) -> str:
-    """Send a free-text chat completion request and return the assistant text."""
+    """Send a free-text chat completion request via NVIDIA NIM and return the assistant text."""
     model_id = os.environ.get("NVIDIA_MODEL_ID", DEFAULT_MODEL)
     messages = [
         {"role": "system", "content": system},
@@ -314,12 +314,12 @@ def chat_text(
         "max_tokens": max_tokens,
     }
     t0 = time.perf_counter()
-    resp = _post(payload, timeout=timeout)
+    resp = _post_chat_completion(payload, timeout=timeout)
     latency_ms = (time.perf_counter() - t0) * 1000.0
     text = _extract_choice_text(resp).strip()
     usage = resp.get("usage") or {}
     try:
-        from observability.telemetry import record_decision_trace
+        from observability.langfuse_and_cloudwatch import record_decision_trace
 
         record_decision_trace(
             name="generate-dispatcher-reply",
@@ -340,7 +340,10 @@ def chat_text(
 
 def _fast_decide(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
     """Deterministic stand-in used when the LLM is unavailable or errors."""
-    from guards import feasible_option_ids, feasible_slot_ids
+    from ai.safety_and_hallucination_guards import (
+        extract_feasible_option_ids,
+        extract_feasible_slot_ids,
+    )
 
     if role == AgentRole.TRIAGE:
         raw_report = scenario.get("report")
@@ -444,7 +447,11 @@ def _fast_decide(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
         }
 
     if role in (AgentRole.DISPATCH, AgentRole.ASSESSMENT):
-        feasible = feasible_slot_ids(scenario) if role == AgentRole.DISPATCH else feasible_option_ids(scenario)
+        feasible = (
+            extract_feasible_slot_ids(scenario)
+            if role == AgentRole.DISPATCH
+            else extract_feasible_option_ids(scenario)
+        )
         selected = feasible[0] if feasible else None
         action = "PROPOSE" if selected else "NO_FEASIBLE_OPTION"
         ask_whom = "NONE" if selected else "COORDINATOR"

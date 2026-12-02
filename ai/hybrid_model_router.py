@@ -10,11 +10,11 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from guards import extract_facts
-from nvidia_agents import AgentRole, chat_text as nvidia_chat_text
-from observability.telemetry import record_decision_trace
+from ai.nvidia_nim_agents import AgentRole, generate_text_with_nvidia
+from ai.safety_and_hallucination_guards import extract_grounded_facts
+from observability.langfuse_and_cloudwatch import record_decision_trace
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 DECISION1_MODEL = "gemini-decision-1"
 DEFAULT_BEDROCK_MODEL = "global.amazon.ergo-1.0"
@@ -38,7 +38,7 @@ def _load_local_env_file(filename: str) -> None:
             os.environ[k] = v
 
 
-def load_secret_env() -> None:
+def load_runtime_secrets() -> None:
     """Hydrate runtime API keys from local .env.* files or AWS Secrets Manager (APP_SECRETS_ARN)."""
     _load_local_env_file(".env.gemini")
     _load_local_env_file(".env.langfuse")
@@ -76,7 +76,7 @@ def _get_bedrock_runtime():
     return _BEDROCK_CLIENT
 
 
-def bedrock_converse_text(
+def invoke_amazon_ergo_bedrock(
     system: str,
     user: str,
     *,
@@ -119,7 +119,7 @@ def bedrock_converse_text(
     return text
 
 
-def generate_human_reply(
+def generate_dispatcher_reply(
     system: str,
     user: str,
     *,
@@ -133,24 +133,24 @@ def generate_human_reply(
     )
     if prefer_bedrock:
         try:
-            return bedrock_converse_text(
+            return invoke_amazon_ergo_bedrock(
                 system, user, temperature=temperature, max_tokens=max_tokens
             )
         except Exception:
             if not os.environ.get("NVIDIA_API_KEY"):
                 raise
     if os.environ.get("NVIDIA_API_KEY"):
-        return nvidia_chat_text(
+        return generate_text_with_nvidia(
             system, user, temperature=temperature, max_tokens=max_tokens, timeout=timeout
         )
-    return bedrock_converse_text(
+    return invoke_amazon_ergo_bedrock(
         system, user, temperature=temperature, max_tokens=max_tokens
     )
 
 
-def call_gemini_decision1(payload_input: str, questions: dict[str, Any]) -> dict[str, Any]:
+def invoke_gemini_decision1(payload_input: str, questions: dict[str, Any]) -> dict[str, Any]:
     """Call Gemini Decision 1 via google-genai SDK (v1beta) or zero-dependency REST fallback."""
-    load_secret_env()
+    load_runtime_secrets()
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         raise RuntimeError("GEMINI_API_KEY is not configured")
@@ -190,7 +190,7 @@ def call_gemini_decision1(payload_input: str, questions: dict[str, Any]) -> dict
 
 
 def _grounded_evidence(scenario: dict[str, Any]) -> list[str]:
-    facts = extract_facts(json.dumps(scenario))
+    facts = extract_grounded_facts(json.dumps(scenario))
     return sorted(facts.ids)[:6] + sorted(facts.times)[:4]
 
 
@@ -309,11 +309,11 @@ def _build_questions(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any
     return questions
 
 
-def ask_decision1_agent(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
-    """Drop-in AgentFn compatible with Service(..., agent=ask_decision1_agent) and agent_evals."""
+def classify_with_gemini_decision1(role: AgentRole, scenario: dict[str, Any]) -> dict[str, Any]:
+    """Drop-in agent classifier compatible with YardOperationsService and evaluation suites."""
     t0 = time.perf_counter()
     questions = _build_questions(role, scenario)
-    ans = call_gemini_decision1(json.dumps(scenario, ensure_ascii=False), questions)
+    ans = invoke_gemini_decision1(json.dumps(scenario, ensure_ascii=False), questions)
     latency_ms = (time.perf_counter() - t0) * 1000.0
 
     if role in (AgentRole.ASSESSMENT, AgentRole.DISPATCH):

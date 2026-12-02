@@ -107,7 +107,7 @@ class SetuHaulServerlessStack(Stack):
             "SetuHaulApiFn",
             runtime=lambda_.Runtime.PYTHON_3_12,
             architecture=lambda_.Architecture.ARM_64,
-            handler="lambda_api.handler",
+            handler="api.aws_lambda_handler.lambda_handler",
             layers=layers,
             code=lambda_.Code.from_asset(
                 str(PACKAGE_ROOT),

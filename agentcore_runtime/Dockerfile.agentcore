@@ -20,7 +20,9 @@ RUN groupadd --gid 10001 app \
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
-COPY *.py *.sql ./
+COPY api ./api
+COPY scheduling ./scheduling
+COPY ai ./ai
 COPY db ./db
 COPY observability ./observability
 COPY agentcore_runtime ./agentcore_runtime
@@ -28,4 +30,4 @@ COPY agentcore_runtime ./agentcore_runtime
 USER 10001:10001
 EXPOSE 8080
 
-CMD ["python", "agentcore_runtime/server.py"]
+CMD ["python", "agentcore_runtime/http_server.py"]

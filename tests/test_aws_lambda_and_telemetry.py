@@ -7,11 +7,12 @@ from unittest.mock import patch
 
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-import lambda_api
-from agentcore_runtime.server import process_invocation
-from decision_agent import generate_human_reply
-import observability.telemetry as telemetry
-from observability.telemetry import (
+from agentcore_runtime.http_server import process_invocation
+from ai.hybrid_model_router import generate_dispatcher_reply
+import api.aws_lambda_handler as aws_lambda_handler
+from api.yard_operations_service import ApiError, YardOperationsService
+import observability.langfuse_and_cloudwatch as telemetry
+from observability.langfuse_and_cloudwatch import (
     emit_emf,
     flush_langfuse,
     get_langfuse_client,
@@ -20,17 +21,16 @@ from observability.telemetry import (
     redact_pii,
     trace_context,
 )
-from service import ApiError, Service
 
 
 class LambdaAndAgentCoreTests(unittest.TestCase):
     def setUp(self):
-        self.svc = Service(":memory:")
-        lambda_api._SERVICE = self.svc
+        self.svc = YardOperationsService(":memory:")
+        aws_lambda_handler._SERVICE_INSTANCE = self.svc
         telemetry._LANGFUSE_CLIENT = None
 
     def tearDown(self):
-        lambda_api._SERVICE = None
+        aws_lambda_handler._SERVICE_INSTANCE = None
         telemetry._LANGFUSE_CLIENT = None
 
     def _apigw_event(self, method: str, path: str, body=None, token=None, qs: str = ""):
@@ -48,23 +48,23 @@ class LambdaAndAgentCoreTests(unittest.TestCase):
 
     def test_apigw_driver_and_manager_isolation(self):
         # Health check under /api prefix
-        resp = lambda_api.handler(self._apigw_event("GET", "/api/health"))
+        resp = aws_lambda_handler.lambda_handler(self._apigw_event("GET", "/api/health"))
         self.assertEqual(resp["statusCode"], 200)
         self.assertEqual(json.loads(resp["body"])["status"], "ok")
 
         # Driver login -> /api/driver/me works -> /api/activity blocked (403)
-        dl = lambda_api.handler(self._apigw_event("POST", "/api/driver/login", {"driver_id": "DRV001"}))
+        dl = aws_lambda_handler.lambda_handler(self._apigw_event("POST", "/api/driver/login", {"driver_id": "DRV001"}))
         self.assertEqual(dl["statusCode"], 200)
         drv_tok = json.loads(dl["body"])["token"]
 
-        me = lambda_api.handler(self._apigw_event("GET", "/api/driver/me", token=drv_tok, qs="now=10:30"))
+        me = aws_lambda_handler.lambda_handler(self._apigw_event("GET", "/api/driver/me", token=drv_tok, qs="now=10:30"))
         self.assertEqual(me["statusCode"], 200)
 
-        blocked = lambda_api.handler(self._apigw_event("GET", "/api/activity", token=drv_tok, qs="now=10:30"))
+        blocked = aws_lambda_handler.lambda_handler(self._apigw_event("GET", "/api/activity", token=drv_tok, qs="now=10:30"))
         self.assertEqual(blocked["statusCode"], 403)
 
     def test_agentcore_gateway_tools_and_runtime_invocation(self):
-        res = lambda_api.handler({
+        res = aws_lambda_handler.lambda_handler({
             "tool": "check_feasible_slots",
             "arguments": {"shipment_id": "SHP1020", "now": "10:00", "eta": "18:45"},
         })
@@ -103,14 +103,14 @@ class LambdaAndAgentCoreTests(unittest.TestCase):
 
     def test_hybrid_ergo_bedrock_and_nvidia_local_fallback(self):
         with patch.dict(os.environ, {"NVIDIA_API_KEY": "nv-test", "USE_BEDROCK": "false"}, clear=False):
-            with patch("decision_agent.nvidia_chat_text", return_value="Bay D1 is ready at 14:30.") as m_nv:
-                out = generate_human_reply("sys", "usr")
+            with patch("ai.hybrid_model_router.generate_text_with_nvidia", return_value="Bay D1 is ready at 14:30.") as m_nv:
+                out = generate_dispatcher_reply("sys", "usr")
                 self.assertEqual(out, "Bay D1 is ready at 14:30.")
                 m_nv.assert_called_once()
 
         with patch.dict(os.environ, {"USE_BEDROCK": "true", "BEDROCK_MODEL_ID": "global.amazon.ergo-1.0"}, clear=False):
-            with patch("decision_agent.bedrock_converse_text", return_value="Your bay D2 slot is confirmed for 15:00.") as m_br:
-                out = generate_human_reply("sys", "usr")
+            with patch("ai.hybrid_model_router.invoke_amazon_ergo_bedrock", return_value="Your bay D2 slot is confirmed for 15:00.") as m_br:
+                out = generate_dispatcher_reply("sys", "usr")
                 self.assertIn("D2", out)
                 m_br.assert_called_once()
 
@@ -203,10 +203,10 @@ class LambdaAndAgentCoreTests(unittest.TestCase):
             with patch("langfuse.Langfuse", side_effect=_fake_langfuse):
                 self.svc.agent = lambda prompt: None
                 with patch(
-                    "service.generate_human_reply",
+                    "api.yard_operations_service.generate_dispatcher_reply",
                     return_value="Hi driver, please reply 1 to select option 1 today.",
                 ):
-                    status, body = self.svc.post_message({
+                    status, body = self.svc.handle_chat_message({
                         "external_id": "msg-trace-1",
                         "sender": "DRV001",
                         "text": "ETA 11:30 for SHP1017, pin 5511",
